@@ -34,7 +34,7 @@ def test_tempo_rejects_missing_key_and_excessive_output_cap(monkeypatch: pytest.
 
 
 def test_tempo_only_reserves_fixed_inputs_and_bounds_attempts() -> None:
-    with patch("app.providers.AsyncOpenAI", return_value=MagicMock()):
+    with patch("app.providers.build_personal_openai", return_value=MagicMock()):
         provider = BoundedTempoProvider(Settings(openai_api_key="fake"))
     with pytest.raises(ProviderError, match="固定"):
         provider.reserve("unapproved input", "balanced")
@@ -51,7 +51,7 @@ def test_tempo_only_reserves_fixed_inputs_and_bounds_attempts() -> None:
 def test_mock_tempo_ignores_openai_environment_and_uses_empty_ram_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DIALOGUE_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-used")
-    with patch("app.providers.AsyncOpenAI") as sdk:
+    with patch("app.providers.build_personal_openai") as sdk:
         with TestClient(create_mock_app()) as client:
             assert client.get("/api/health").json()["provider"] == "mock"
             assert client.get("/api/evaluation/tempo").json()["provider"] == "mock"

@@ -1,22 +1,28 @@
 # Security Policy
 
-## Supported scope
+## 対応する使い方
 
-The current application is designed for a single user on one PC. Both the Vite development server and FastAPI bind to `127.0.0.1`. Authentication, rate limiting, TLS termination, and multi-user data isolation are not implemented.
+信頼できる一人の利用者が、一台のPC上で使う構成です。Vite・FastAPIは `127.0.0.1` にバインドします。**インターネットやLANに公開せず、共有Coreは一つのサーバープロセス・1ワーカーで起動してください。** 複数利用者の分離、TLS、アプリ公開サーバーとしての運用は対象外です。
 
-Do not expose the Backend port directly to the Internet. Making the source repository public does not make the running application a public service.
+共有モードではWebとDesktopのトークンを別にし、ループバックの接続元・Host、Originがある場合はその一致を確認します。WebのトークンはViteが付与し、DesktopのトークンはElectronのメインプロセスが保持します。どちらも画面のコードには渡しません。DesktopのAPI操作は許可リスト、セッション、対応機能、起動IDなどで制限します。Desktopの記憶編集では版を確認し、古い一覧から上書きしません。
 
-## Data and secrets
+発話権は対応クライアント同士を協調させるためのもので、同じPCの別アプリ・旧クライアントや音声機器の出力を強制停止する機能ではありません。現在の対応Coreを確認できない場合、共有モードでの音声はテキストへ退避します。
 
-- The default Mock Provider keeps dialogue text on the local machine.
-- The OpenAI Provider is opt-in and reads `OPENAI_API_KEY` only in the Backend process.
-- Push-to-Talk sends audio only to the loopback FastAPI service and uses local faster-whisper inference.
-- Normal conversation history is held in RAM. Only explicitly registered long-term memory is stored in `backend/.local/memory.sqlite3`.
-- Local `.env` files, SQLite data, runtime logs, VRM files, and generated builds are excluded from Git.
-- Do not store passwords, API keys, financial data, medical data, or other sensitive information in long-term memory.
+## どのデータがどこへ行くか
 
-See [ARCHITECTURE.md](ARCHITECTURE.md#dataと外部通信) for the detailed data flow and trust boundaries.
+| 機能 | 通信・保存の境界 |
+| --- | --- |
+| 定型応答・端末内LLM | Mockは外部リクエストなし。Ollamaを明示設定した場合は同じPCのモデルを使います。通常会話はクライアント別の短期セッションとしてRAMに保持します。 |
+| 長期記憶・接し方 | 承認した記憶・方針・必要な根拠をSQLiteに保存します。ローカル意味検索のデータは記憶から派生し、版変更時に検証・更新します。記憶DBは暗号化されません。長期保存が不要な機微情報を入力しないでください。 |
+| 音声・カメラ | マイク・カメラは本人の操作で開始。音声認識はPC内、VOICEVOXはローカル。カメラのランドマーク処理は端末内で、本人の識別・感情の推定はしません。画面共有はWebで明示選択した静止画1枚。アプリは画面を常時録画・送信しません。 |
+| OpenAI対話 | 明示設定した個人Projectへ、入力と応答に必要な範囲の直近文脈・関連情報を送ります。記憶の利用をオフにするとそのターンでは検索・適用を止めますが、すでに会話に出た内容まで消すものではありません。必要なら新しい会話も開始してください。 |
+| 外部Vision | 画像そのものの外部送信は画像ごとに明示確認。取得した説明をOpenAIとの対話に使う許可は別です。共有を解除すると今後は使いませんが、すでに送信・表示されたものは回収できません。 |
+| 外部振り返り・提案 | 通常対話とは別の許可が必要です。設定と同意があるときだけ、直近の確定発言や関連する承認記録などを送ります。振り返りに応答本文を含める許可はさらに別です。画像・録音は振り返り・提案に送りません。 |
 
-## Reporting a vulnerability
+候補の生成に保存・操作の権限はありません。情報の解釈や認識が正しい保証はなく、内容と根拠を確認してから承認してください。設定をオフにしたり処理を止めたりしても、すでに外部へ届いた情報や発生済みの課金は取り消せません。`store=False` は保存ゼロを保証するものではありません。外部APIの利用条件も確認してください。
 
-Please use GitHub's **Report a vulnerability** flow in the Security tab when available. Include the affected path, a minimal reproduction, the impact, and any suggested mitigation. Do not open a public issue containing an API key, private recording, local database, or other sensitive data.
+## 認証情報の扱いと報告
+
+- APIキーやCoreトークンは起動時の環境変数に入力し、チャット、Git、`VITE_` 変数、スクリーンショット、ログに入れないでください。AdaptiveのOpenAI接続には専用の個人Projectを使い、会社など別のスコープのキーと混ぜないでください。
+- SQLite、VRM、音声、ユーザー設定、ビルド出力はソースと一緒に配布しないでください。[起動・設定](docs/DEMO.md) · [処理の構成](ARCHITECTURE.md)
+- 脆弱性はGitHubのSecurityタブの **Report a vulnerability** が利用できる場合はそちらへ。影響、該当箇所、機密情報を含まない再現条件だけを共有してください。秘密や実会話を公開Issueに書かないでください。

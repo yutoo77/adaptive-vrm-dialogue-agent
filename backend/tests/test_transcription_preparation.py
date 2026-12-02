@@ -93,3 +93,27 @@ def test_preparation_api_is_explicit_safe_and_does_not_touch_conversation(cached
             assert client.get("/api/health").status_code == 200
             assert factory.call_count == 1
             model.transcribe.assert_not_called()
+
+
+def test_transcription_api_separates_prepared_model_and_inference_time() -> None:
+    with patch("app.persistent_memory.PersistentMemoryStore", side_effect=PersistentMemoryStore.in_memory):
+        from app.main import create_app
+    provider = FasterWhisperTranscriptionProvider(Settings())
+    model = SimpleNamespace(
+        model=SimpleNamespace(device="cpu", compute_type="int8_float32"),
+        transcribe=Mock(return_value=(
+            [SimpleNamespace(text="合成テスト")], SimpleNamespace(duration=1, language="ja", language_probability=1.0),
+        )),
+    )
+    with patch("app.transcription.WhisperModel", return_value=model), TestClient(create_app(
+        settings=Settings(), transcription_provider=provider, persistent_memory_store=PersistentMemoryStore.in_memory(),
+    )) as client:
+        assert client.post("/api/transcription/prepare").status_code == 200
+        with patch("app.transcription.perf_counter", side_effect=[1.0, 2.0, 2.125]):
+            response = client.post("/api/transcription", files={"audio": ("synthetic.wav", b"synthetic", "audio/wav")})
+        assert response.status_code == 200
+        assert response.headers["server-timing"] == "stt_load;dur=0, stt_inference;dur=125"
+        assert response.headers["cache-control"] == "no-store"
+        payload = response.json()
+        assert (payload["model_load_ms"], payload["inference_ms"]) == (0, 125)
+        assert (payload["runtime_device"], payload["runtime_compute_type"]) == ("cpu", "int8_float32")

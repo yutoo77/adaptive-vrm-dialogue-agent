@@ -1,9 +1,159 @@
 import type { GazeBehavior, PerformanceEmotion, PerformancePlan } from "../types/character";
+import type { SpeechRateAdjustment } from "../speech/types";
+import type { AdaptivePolicy, SpeechStageCue, StageDirection } from "./AdaptiveStage";
 
-export type DialogueProviderName = "mock" | "openai";
+export type DialogueProviderName = "mock" | "ollama" | "openai";
 export type DialogueRole = "user" | "assistant";
 export const RESPONSE_STYLES = ["concise", "balanced", "detailed", "beginner"] as const;
 export type ResponseStyle = (typeof RESPONSE_STYLES)[number];
+export const MEMORY_KINDS = ["semantic", "episodic"] as const;
+export const MEMORY_FACETS = ["general", "preference", "goal", "project", "detail"] as const;
+export const DIALOGUE_PURPOSES = ["general", "learning", "consultation", "casual", "development"] as const;
+export type MemoryKind = (typeof MEMORY_KINDS)[number];
+export type MemoryFacet = (typeof MEMORY_FACETS)[number];
+export type DialoguePurpose = (typeof DIALOGUE_PURPOSES)[number];
+
+export interface DialogueOptions {
+  readonly expected_provider?: DialogueProviderName;
+  readonly use_persistent_memory?: boolean;
+  readonly suggest_memory?: boolean;
+  readonly adaptive_context?: boolean;
+  readonly learning_tools?: boolean;
+  readonly visual_context?: TurnVisualContext;
+  readonly unavailable_visual_reference?: true;
+  readonly reflect_after_turn?: boolean;
+  readonly experience_reflection?: boolean;
+  readonly timed_stage_cues?: boolean;
+  readonly stage_policy_stream?: boolean;
+  readonly speech_cadence?: boolean;
+  readonly speech_rate_adaptation?: boolean;
+  readonly deep_reasoning?: boolean;
+  readonly proactive?: {
+    readonly enabled: boolean;
+    readonly local_minute: number;
+    readonly quiet_start: number;
+    readonly quiet_end: number;
+    readonly paused: boolean;
+    readonly speak?: boolean;
+    readonly model_planning?: boolean;
+  };
+}
+
+export interface ProactiveOffer {
+  readonly action: "suggest";
+  readonly reason: "related_goal";
+  readonly memory_id: string;
+  readonly revision: number;
+  readonly label: string;
+  readonly speech_offer?: string;
+  readonly intent?: "continue_topic" | "check_in" | "plan_next_step";
+  readonly preview?: string;
+  readonly presentation?: "prepared" | "visible" | "deferred";
+}
+
+export type ProactiveUpdate = ProactiveOffer | {
+  readonly action: "pending";
+  readonly reason: "model_pending";
+  readonly plan_offer: string;
+} | {
+  readonly action: "pending";
+  readonly reason: "model_later";
+  readonly plan_offer: string;
+  readonly retry_after_ms: number;
+};
+
+export interface MemoryTimeline {
+  readonly horizon: "stable" | "ongoing" | "episode" | "temporary";
+  readonly occurred_at: string | null;
+  readonly expires_at: string | null;
+  readonly topic: string | null;
+  readonly scope: string | null;
+  readonly attribute?: string | null;
+  readonly valid_from?: string | null;
+  readonly valid_until?: string | null;
+}
+
+export interface SharedDecisionDraft {
+  readonly topic: string;
+  readonly choice: string;
+  readonly reason: string;
+}
+
+export interface VisualObservation {
+  readonly description: string;
+  readonly visibility: "visible" | "unclear";
+  readonly objects?: readonly ObservedObject[];
+  readonly details?: readonly VisualDetail[];
+}
+
+export interface VisualDetail {
+  readonly kind: "layout" | "text" | "relationship";
+  readonly region: ObservedObject["position"];
+  readonly detail: string;
+}
+
+export interface ObservedObject {
+  readonly label: string;
+  readonly color: string | null;
+  readonly position: "left" | "center" | "right" | "unknown";
+}
+
+export interface TurnVisualContext {
+  readonly observation: VisualObservation;
+  readonly allow_openai_description: boolean;
+  readonly question_focus?: "color";
+  readonly target_id?: string;
+  readonly focus_index?: number;
+  readonly follow_up?: boolean;
+}
+
+export interface MemoryWriteOptions {
+  readonly kind?: MemoryKind;
+  readonly facet?: MemoryFacet;
+  readonly enabled?: boolean;
+  readonly expected_revision?: number;
+}
+
+export interface MemoryCandidate {
+  readonly content: string;
+  readonly kind: MemoryKind;
+  readonly facet: MemoryFacet;
+  readonly duplicate: boolean;
+  readonly conflicts: readonly {
+    readonly id: string;
+    readonly content: string;
+    readonly revision: number;
+  }[];
+}
+
+interface ContextMemoryReference {
+  readonly id: string;
+  readonly score: number;
+  readonly method: string;
+}
+
+export interface AIContextTrace {
+  readonly purpose: DialoguePurpose;
+  readonly effective_style: ResponseStyle;
+  readonly memory_refs: readonly ContextMemoryReference[];
+  readonly retrieved_memory_refs?: readonly ContextMemoryReference[];
+  readonly retrieval_selection?: "selected" | "no_candidate" | "missing_evidence" | "general_question" | "ambiguous" | null;
+  readonly retrieval_planner_calls?: number;
+  readonly retrieval: "off" | "lexical" | "hybrid";
+  readonly tools: { readonly status: string; readonly calls: number };
+  readonly input_chars: number;
+  readonly retrieval_mode?: string;
+  readonly depth_route?: string;
+  readonly depth_reserved_usd?: number | null;
+  readonly model_run?: {
+    readonly model: string;
+    readonly calls: number;
+    readonly elapsed_ms: number;
+    readonly input_tokens: number | null;
+    readonly output_tokens: number | null;
+    readonly estimated_usd: number | null;
+  } | null;
+}
 
 export interface CharacterVoiceProfile {
   readonly provider: "voicevox";
@@ -39,6 +189,8 @@ export interface DialogueHealth {
   readonly status: "ready" | "configuration_error";
   readonly provider: DialogueProviderName;
   readonly model: string;
+  readonly deep_model_configured?: boolean;
+  readonly proactive_model_configured?: boolean;
   readonly api_key_configured: boolean;
   readonly message: string;
   readonly session_memory_enabled: boolean;
@@ -69,6 +221,12 @@ export interface PersistentMemoryItem {
   readonly created_at: string;
   readonly updated_at: string;
   readonly use_count: number;
+  readonly kind?: MemoryKind;
+  readonly facet?: MemoryFacet;
+  readonly enabled?: boolean;
+  readonly revision?: number;
+  readonly timeline?: MemoryTimeline;
+  readonly lineage?: readonly { readonly id: string; readonly revision: number; readonly content_hash: string }[];
 }
 
 export interface PersistentMemoryListResponse {
@@ -107,6 +265,12 @@ export interface DialogueResponse {
   readonly session_summary_available: boolean;
   readonly relevant_memory_count: number;
   readonly saved_memory: PersistentMemoryItem | null;
+  readonly memory_candidate?: MemoryCandidate | null;
+  readonly ai_context?: AIContextTrace | null;
+  readonly stage_direction?: StageDirection | null;
+  readonly reflection_ready?: boolean;
+  readonly experience_ready?: boolean;
+  readonly proactive?: ProactiveUpdate | null;
 }
 
 export interface DialogueStreamStartEvent {
@@ -130,6 +294,9 @@ export interface DialogueStreamCompleteEvent {
 export type DialogueStreamEvent =
   | DialogueStreamStartEvent
   | DialogueStreamTextDeltaEvent
+  | { readonly type: "turn_pacing"; readonly gap_ms: number; readonly rateAdjustment?: SpeechRateAdjustment }
+  | { readonly type: "turn_stage_policy"; readonly policy: AdaptivePolicy }
+  | SpeechStageCue
   | DialogueStreamCompleteEvent;
 
 export interface SessionResetResponse {

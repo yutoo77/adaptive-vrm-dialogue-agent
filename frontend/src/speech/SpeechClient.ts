@@ -1,6 +1,7 @@
 import { SPEECH_VISEMES, type SpeechHealth, type SpeechSynthesisResult, type SpeechTiming } from "./types";
-import type { VoiceCatalog, VoiceSettings } from "./types";
+import type { SpeechRateAdjustment, VoiceCatalog, VoiceSettings } from "./types";
 import { isVoiceCatalog } from "./voicePreferences";
+import type { SpeechTransferPhase } from "./pipelineTiming";
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -24,72 +25,103 @@ export class SpeechClient {
   ) {}
 
   public async getHealth(signal?: AbortSignal): Promise<SpeechHealth> {
-    const response = await this.fetchWithTimeout("/speech/health", { method: "GET" }, signal, 5_000);
-    const payload: unknown = await response.json().catch(() => null);
-    if (!response.ok) throw createSpeechApiError(response.status, payload);
-    if (!isSpeechHealth(payload)) {
-      throw new SpeechApiError("音声Backendから不正な接続情報が返りました。");
-    }
-    return payload;
+    return await this.fetchWithTimeout("/speech/health", { method: "GET" }, signal, 5_000, async (response) => {
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) throw createSpeechApiError(response.status, payload);
+      if (!isSpeechHealth(payload)) throw new SpeechApiError("音声Backendから不正な接続情報が返りました。");
+      return payload;
+    });
   }
 
   public async getVoices(signal?: AbortSignal): Promise<VoiceCatalog> {
-    const response = await this.fetchWithTimeout("/speech/voices", { method: "GET" }, signal, 5_000);
-    const payload: unknown = await response.json().catch(() => null);
-    if (!response.ok) throw createSpeechApiError(response.status, payload);
-    if (!isVoiceCatalog(payload)) throw new SpeechApiError("声の一覧を読み込めませんでした。");
-    return payload;
-  }
-
-  public async synthesize(text: string, signal?: AbortSignal, voice?: VoiceSettings): Promise<SpeechSynthesisResult> {
-    const response = await this.fetchWithTimeout(
-      "/speech",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "audio/wav" },
-        body: JSON.stringify({ text, voice }),
-      },
-      signal,
-      this.timeoutMs,
-    );
-    if (!response.ok) {
+    return await this.fetchWithTimeout("/speech/voices", { method: "GET" }, signal, 5_000, async (response) => {
       const payload: unknown = await response.json().catch(() => null);
-      throw createSpeechApiError(response.status, payload);
-    }
-
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-    if (!contentType.startsWith("audio/wav")) {
-      throw new SpeechApiError("音声BackendからWAV以外の応答が返りました。", response.status);
-    }
-    const audio = await response.blob();
-    if (!(await isWav(audio))) {
-      throw new SpeechApiError("音声Backendから有効なWAVが返りませんでした。", response.status);
-    }
-    return { audio, timing: parseSpeechTiming(response.headers) };
+      if (!response.ok) throw createSpeechApiError(response.status, payload);
+      if (!isVoiceCatalog(payload)) throw new SpeechApiError("声の一覧を読み込めませんでした。");
+      return payload;
+    });
   }
 
-  private async fetchWithTimeout(
+  public async synthesize(
+    text: string, signal?: AbortSignal, voice?: VoiceSettings, observeTransfer?: (phase: SpeechTransferPhase) => void,
+    rateAdjustment?: SpeechRateAdjustment,
+  ): Promise<SpeechSynthesisResult> {
+    let observing = true;
+    const report = (phase: SpeechTransferPhase): void => {
+      if (!observing || signal?.aborted) return;
+      try { observeTransfer?.(phase); } catch { /* Diagnostics must not interrupt audio. */ }
+    };
+    try {
+      return await this.fetchWithTimeout(
+        "/speech",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "audio/wav" },
+          body: JSON.stringify({ text, voice, rate_adjustment: rateAdjustment }),
+        },
+        signal,
+        this.timeoutMs,
+        async (response) => {
+          report("response_headers");
+          if (!response.ok) {
+            const payload: unknown = await response.json().catch(() => null);
+            throw createSpeechApiError(response.status, payload);
+          }
+          const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+          if (!contentType.startsWith("audio/wav")) {
+            throw new SpeechApiError("音声BackendからWAV以外の応答が返りました。", response.status);
+          }
+          const audio = await response.blob();
+          report("audio_received");
+          if (!(await isWav(audio))) {
+            throw new SpeechApiError("音声Backendから有効なWAVが返りませんでした。", response.status);
+          }
+          report("wav_validated");
+          const ratePercent = parseBoundedInteger(response.headers.get("x-speech-rate-percent"), 60, 160);
+          return { audio, timing: parseSpeechTiming(response.headers), ...(ratePercent === null ? {} : { ratePercent }) };
+        },
+      );
+    } finally {
+      observing = false;
+    }
+  }
+
+  private async fetchWithTimeout<T>(
     path: string,
     init: RequestInit,
     parentSignal: AbortSignal | undefined,
     timeoutMs: number,
-  ): Promise<Response> {
+    read: (response: Response) => Promise<T>,
+  ): Promise<T> {
     const controller = new AbortController();
     const abortFromParent = (): void => controller.abort(parentSignal?.reason);
     parentSignal?.addEventListener("abort", abortFromParent, { once: true });
     const timeout = globalThis.setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
+    let rejectAbort: (() => void) | null = null;
 
     try {
-      return await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
+      parentSignal?.throwIfAborted();
+      const aborted = new Promise<never>((_resolve, reject) => {
+        rejectAbort = () => reject(controller.signal.reason);
+        controller.signal.addEventListener("abort", rejectAbort, { once: true });
+      });
+      const consumed = this.fetchImpl(`${this.baseUrl}${path}`, { ...init, signal: controller.signal }).then((response) => {
+        controller.signal.throwIfAborted();
+        return read(response);
+      });
+      // The deadline covers body download and validation, not just headers.
+      return await Promise.race([consumed, aborted]);
     } catch (error: unknown) {
       if (controller.signal.aborted && !parentSignal?.aborted) {
         throw new SpeechApiError("音声生成が時間内に完了しませんでした。", 504, "client_timeout");
       }
       if (parentSignal?.aborted) throw error;
+      if (error instanceof SpeechApiError) throw error;
       throw new SpeechApiError("音声Backendへ接続できませんでした。VOICEVOXの起動状態を確認してください。");
     } finally {
       globalThis.clearTimeout(timeout);
       parentSignal?.removeEventListener("abort", abortFromParent);
+      if (rejectAbort) controller.signal.removeEventListener("abort", rejectAbort);
     }
   }
 }

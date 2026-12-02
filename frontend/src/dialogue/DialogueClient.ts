@@ -1,11 +1,20 @@
-import { isResponseStyle } from "./types";
+import { DIALOGUE_PURPOSES, isResponseStyle, MEMORY_FACETS, MEMORY_KINDS } from "./types";
+import type { SpeechRateAdjustment } from "../speech/types";
+import {
+  isSpeechGapMs, parseAdaptivePolicy, parseSpeechRateAdjustment, parseSpeechStageCue, parseStageDirection,
+  type AdaptivePolicy, type SpeechStageCue,
+} from "./AdaptiveStage";
 import type {
+  AIContextTrace,
   CharacterProfile,
   DialogueCancellationResponse,
   DialogueHealth,
+  DialogueOptions,
   DialogueProviderName,
   DialogueResponse,
   DialogueStreamEvent,
+  MemoryCandidate,
+  MemoryWriteOptions,
   PersistentMemoryClearResponse,
   PersistentMemoryDeleteResponse,
   PersistentMemoryItem,
@@ -13,7 +22,9 @@ import type {
   PersistentMemoryMutationResponse,
   ResponseStyle,
   SessionResetResponse,
+  SharedDecisionDraft,
 } from "./types";
+import { parseProactiveUpdate } from "./proactive";
 import { isPerformancePlan } from "../types/character";
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -50,13 +61,14 @@ export class DialogueClient {
     sessionId: string,
     responseStyle: ResponseStyle,
     signal?: AbortSignal,
+    options?: DialogueOptions,
   ): Promise<DialogueResponse> {
     const payload = await this.request(
       "/dialogue",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, session_id: sessionId, response_style: responseStyle }),
+        headers: { "Content-Type": "application/json", ...expectedProviderHeader(options) },
+        body: this.dialogueBody(message, sessionId, responseStyle, options),
       },
       signal,
       this.timeoutMs,
@@ -64,7 +76,7 @@ export class DialogueClient {
     if (!isDialogueResponse(payload)) {
       throw new DialogueApiError("Backendから不正な応答が返りました。");
     }
-    return payload;
+    return validateDialogueExtras(payload);
   }
 
   public async streamMessage(
@@ -73,17 +85,28 @@ export class DialogueClient {
     responseStyle: ResponseStyle,
     onTextDelta: (delta: string) => void,
     signal?: AbortSignal,
+    options?: DialogueOptions,
+    onStageCue?: (cue: SpeechStageCue) => void,
+    onSpeechCadence?: (gapMs: number, adjustment?: SpeechRateAdjustment) => void,
+    onTurnStagePolicy?: (policy: AdaptivePolicy) => void,
   ): Promise<DialogueResponse> {
     const controller = new AbortController();
     const abortFromParent = (): void => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abortFromParent, { once: true });
     const timeout = globalThis.setTimeout(() => controller.abort(new Error("timeout")), this.timeoutMs);
+    const supportsRate = Boolean(onSpeechCadence && options?.adaptive_context === true);
+    const supportsStagePolicy = Boolean(onTurnStagePolicy && options?.adaptive_context === true);
 
     try {
       const response = await this.fetchImpl(`${this.baseUrl}/dialogue/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
-        body: JSON.stringify({ message, session_id: sessionId, response_style: responseStyle }),
+        headers: { "Content-Type": "application/json", Accept: "application/x-ndjson", ...expectedProviderHeader(options) },
+        body: this.dialogueBody(message, sessionId, responseStyle, {
+          ...options,
+          ...(onSpeechCadence ? { speech_cadence: true } : {}),
+          ...(supportsRate ? { speech_rate_adaptation: true } : {}),
+          ...(supportsStagePolicy ? { stage_policy_stream: true } : {}),
+        }),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -98,6 +121,9 @@ export class DialogueClient {
       const decoder = new TextDecoder();
       let buffer = "";
       let started = false;
+      let textStarted = false;
+      let cadenceReceived = false;
+      let policyReceived = false;
       let completed: DialogueResponse | null = null;
       const acceptEvent = (event: DialogueStreamEvent | null): void => {
         if (!event) return;
@@ -107,7 +133,26 @@ export class DialogueClient {
           return;
         }
         if (!started || completed) throw invalidStreamError();
-        if (event.type === "text_delta") onTextDelta(event.delta);
+        if (event.type === "turn_pacing") {
+          if (!textStarted && !cadenceReceived) {
+            cadenceReceived = true;
+            if (event.rateAdjustment && supportsRate) onSpeechCadence?.(event.gap_ms, event.rateAdjustment);
+            else if (event.gap_ms > 0) onSpeechCadence?.(event.gap_ms);
+          }
+          return;
+        }
+        if (event.type === "turn_stage_policy") {
+          if (!textStarted && !policyReceived && supportsStagePolicy) {
+            policyReceived = true;
+            onTurnStagePolicy?.(event.policy);
+          }
+          return;
+        }
+        if (event.type === "text_delta") {
+          textStarted = true;
+          onTextDelta(event.delta);
+        }
+        if (event.type === "stage_cue") onStageCue?.(event);
         if (event.type === "complete") completed = event.response;
       };
       while (true) {
@@ -131,14 +176,14 @@ export class DialogueClient {
           "incomplete_stream",
         );
       }
-      return completed;
+      return validateDialogueExtras(completed);
     } catch (error: unknown) {
       if (error instanceof DialogueApiError) throw error;
       if (controller.signal.aborted && !signal?.aborted) {
         throw new DialogueApiError("Backendの応答が時間内に返りませんでした。", 504, "client_timeout");
       }
       if (signal?.aborted) throw error;
-      throw new DialogueApiError("Backendへ接続できませんでした。起動状態を確認してください。");
+      throw new DialogueApiError("Backendへ接続できませんでした。起動状態を確認してください。", null, "backend_connection_lost");
     } finally {
       globalThis.clearTimeout(timeout);
       signal?.removeEventListener("abort", abortFromParent);
@@ -179,16 +224,36 @@ export class DialogueClient {
     return payload;
   }
 
-  public async createMemory(content: string, signal?: AbortSignal): Promise<PersistentMemoryMutationResponse> {
-    return this.mutateMemory("/memories", "POST", content, signal);
+  public async createMemory(
+    content: string,
+    signal?: AbortSignal,
+    options?: MemoryWriteOptions,
+  ): Promise<PersistentMemoryMutationResponse> {
+    return this.mutateMemory("/memories", "POST", content, signal, options);
+  }
+
+  public async createSharedDecision(
+    draft: SharedDecisionDraft, signal?: AbortSignal,
+  ): Promise<PersistentMemoryMutationResponse> {
+    const { topic, choice, reason } = draft;
+    const payload = await this.request("/memories/shared-decision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic, choice, reason, approved: true }),
+    }, signal, 5_000);
+    if (!isPersistentMemoryMutationResponse(payload)) {
+      throw new DialogueApiError("Backendから不正な記憶情報が返りました。");
+    }
+    return payload;
   }
 
   public async updateMemory(
     memoryId: string,
     content: string,
     signal?: AbortSignal,
+    options?: MemoryWriteOptions,
   ): Promise<PersistentMemoryMutationResponse> {
-    return this.mutateMemory(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", content, signal);
+    return this.mutateMemory(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", content, signal, options);
   }
 
   public async deleteMemory(memoryId: string, signal?: AbortSignal): Promise<PersistentMemoryDeleteResponse> {
@@ -217,13 +282,14 @@ export class DialogueClient {
     method: "POST" | "PATCH",
     content: string,
     signal?: AbortSignal,
+    options?: MemoryWriteOptions,
   ): Promise<PersistentMemoryMutationResponse> {
     const payload = await this.request(
       path,
       {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ ...options, content }),
       },
       signal,
       5_000,
@@ -232,6 +298,17 @@ export class DialogueClient {
       throw new DialogueApiError("Backendから不正な長期記憶更新情報が返りました。");
     }
     return payload;
+  }
+
+  private dialogueBody(
+    message: string,
+    sessionId: string,
+    responseStyle: ResponseStyle,
+    options?: DialogueOptions,
+  ): string {
+    const body = { ...options };
+    delete body.expected_provider;
+    return JSON.stringify({ ...body, message, session_id: sessionId, response_style: responseStyle });
   }
 
   private async request(
@@ -256,7 +333,7 @@ export class DialogueClient {
         throw new DialogueApiError("Backendの応答が時間内に返りませんでした。", 504, "client_timeout");
       }
       if (parentSignal?.aborted) throw error;
-      throw new DialogueApiError("Backendへ接続できませんでした。起動状態を確認してください。");
+      throw new DialogueApiError("Backendへ接続できませんでした。起動状態を確認してください。", null, "backend_connection_lost");
     } finally {
       globalThis.clearTimeout(timeout);
       parentSignal?.removeEventListener("abort", abortFromParent);
@@ -377,6 +454,78 @@ function isDialogueResponse(value: unknown): value is DialogueResponse {
   );
 }
 
+function validateDialogueExtras(response: DialogueResponse): DialogueResponse {
+  const verified = { ...response };
+  // Optional diagnostics must not discard an otherwise valid completed reply.
+  if (verified.memory_candidate != null && !isMemoryCandidate(verified.memory_candidate)) {
+    verified.memory_candidate = null;
+  }
+  if (verified.ai_context != null && !isAIContextTrace(verified.ai_context)) verified.ai_context = null;
+  if (verified.stage_direction != null) verified.stage_direction = parseStageDirection(verified.stage_direction);
+  if ("reflection_ready" in verified && typeof verified.reflection_ready !== "boolean") delete verified.reflection_ready;
+  if ("experience_ready" in verified && typeof verified.experience_ready !== "boolean") delete verified.experience_ready;
+  if ("proactive" in verified) verified.proactive = parseProactiveUpdate(verified.proactive);
+  return verified;
+}
+
+function isMemoryCandidate(value: unknown): value is MemoryCandidate {
+  return isRecord(value) &&
+    typeof value["content"] === "string" &&
+    value["content"].length > 0 && value["content"].length <= 500 &&
+    MEMORY_KINDS.some((kind) => value["kind"] === kind) &&
+    MEMORY_FACETS.some((facet) => value["facet"] === facet) &&
+    typeof value["duplicate"] === "boolean" &&
+    Array.isArray(value["conflicts"]) &&
+    value["conflicts"].length <= 8 &&
+    value["conflicts"].every((conflict: unknown) =>
+      isRecord(conflict) && isMemoryReference(conflict) &&
+      typeof conflict["content"] === "string" && conflict["content"].length <= 500 &&
+      isRevision(conflict["revision"]),
+    );
+}
+
+function isAIContextTrace(value: unknown): value is AIContextTrace {
+  return isRecord(value) &&
+    DIALOGUE_PURPOSES.some((purpose) => value["purpose"] === purpose) &&
+    isResponseStyle(value["effective_style"]) &&
+    ["off", "lexical", "hybrid"].some((mode) => value["retrieval"] === mode) &&
+    isContextMemoryReferences(value["memory_refs"]) &&
+    (value["retrieved_memory_refs"] === undefined || isContextMemoryReferences(value["retrieved_memory_refs"])) &&
+    (value["retrieval_selection"] == null ||
+      ["selected", "no_candidate", "missing_evidence", "general_question", "ambiguous"].includes(value["retrieval_selection"] as string)) &&
+    (value["retrieval_planner_calls"] === undefined ||
+      (Number.isInteger(value["retrieval_planner_calls"]) && isNumberInRange(value["retrieval_planner_calls"], 0, 1))) &&
+    isRecord(value["tools"]) &&
+    typeof value["tools"]["status"] === "string" && value["tools"]["status"].length <= 80 &&
+    Number.isInteger(value["tools"]["calls"]) && isNumberInRange(value["tools"]["calls"], 0, 10) &&
+    (value["model_run"] == null || isModelRun(value["model_run"])) &&
+    Number.isInteger(value["input_chars"]) && isNumberInRange(value["input_chars"], 0, Number.MAX_SAFE_INTEGER);
+}
+
+function isContextMemoryReferences(value: unknown): boolean {
+  return Array.isArray(value) && value.length <= 10 && value.every((reference: unknown) =>
+    isRecord(reference) && isMemoryReference(reference) &&
+    isNumberInRange(reference["score"], 0, Number.MAX_SAFE_INTEGER) &&
+    typeof reference["method"] === "string" && reference["method"].length <= 80,
+  );
+}
+
+function isModelRun(value: unknown): boolean {
+  return isRecord(value) && typeof value["model"] === "string" && value["model"].length <= 120 &&
+    isNumberInRange(value["calls"], 0, 20) && isNumberInRange(value["elapsed_ms"], 0, 600_000) &&
+    (value["estimated_usd"] === null || isNumberInRange(value["estimated_usd"], 0, 100)) &&
+    ["input_tokens", "output_tokens"].every((field) => value[field] === null ||
+      (isNumberInRange(value[field], 0, Number.MAX_SAFE_INTEGER) && Number.isInteger(value[field])));
+}
+
+function isMemoryReference(value: Record<string, unknown>): boolean {
+  return typeof value["id"] === "string" && /^[a-f0-9]{32}$/.test(value["id"]);
+}
+
+function isRevision(value: unknown): boolean {
+  return Number.isInteger(value) && isNumberInRange(value, 1, Number.MAX_SAFE_INTEGER);
+}
+
 function isEmotionalContinuity(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -433,6 +582,18 @@ function parseDialogueStreamEvent(line: string): DialogueStreamEvent | null {
   if (value["type"] === "complete" && isDialogueResponse(value["response"])) {
     return value as unknown as DialogueStreamEvent;
   }
+  if (value["type"] === "turn_pacing") {
+    const gap = value["gap_ms"];
+    const rateAdjustment = parseSpeechRateAdjustment(value["speed_percent"], value["speed_source"]);
+    if ((!isSpeechGapMs(gap) && !(gap === 0 && rateAdjustment)) ||
+      (!rateAdjustment && (value["speed_percent"] !== undefined || value["speed_source"] !== undefined))) return null;
+    return typeof gap === "number" ? { type: "turn_pacing", gap_ms: gap, ...(rateAdjustment ? { rateAdjustment } : {}) } : null;
+  }
+  if (value["type"] === "turn_stage_policy") {
+    const policy = parseAdaptivePolicy(value["policy"]);
+    return policy ? { type: "turn_stage_policy", policy } : null;
+  }
+  if (value["type"] === "stage_cue") return parseSpeechStageCue(value);
   throw new DialogueApiError("Backendから不正なStreaming応答が返りました。", 502, "invalid_stream");
 }
 
@@ -456,7 +617,11 @@ function isPersistentMemoryItem(value: unknown): value is PersistentMemoryItem {
     (value["source"] === "manual" || value["source"] === "explicit") &&
     typeof value["created_at"] === "string" &&
     typeof value["updated_at"] === "string" &&
-    typeof value["use_count"] === "number"
+    typeof value["use_count"] === "number" &&
+    (value["kind"] === undefined || MEMORY_KINDS.some((kind) => value["kind"] === kind)) &&
+    (value["facet"] === undefined || MEMORY_FACETS.some((facet) => value["facet"] === facet)) &&
+    (value["enabled"] === undefined || typeof value["enabled"] === "boolean") &&
+    (value["revision"] === undefined || isRevision(value["revision"]))
   );
 }
 
@@ -491,7 +656,11 @@ function isSessionResetResponse(value: unknown): value is SessionResetResponse {
 }
 
 function isProviderName(value: unknown): value is DialogueProviderName {
-  return value === "mock" || value === "openai";
+  return value === "mock" || value === "ollama" || value === "openai";
+}
+
+function expectedProviderHeader(options?: DialogueOptions): Record<string, string> {
+  return options?.expected_provider ? { "X-Adaptive-Expected-Provider": options.expected_provider } : {};
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

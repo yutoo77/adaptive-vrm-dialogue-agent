@@ -1,0 +1,45 @@
+.shared-focus {
+  position: absolute;
+  z-index: 6;
+  inset-block-start: 44%;
+  inset-inline-start: 15%;
+  margin: 0;
+  --shared-focus-width: clamp(70px, 15vw, 175px);
+  inline-size: min(var(--shared-focus-width), calc(16dvh * var(--shared-focus-ratio, 1.333)));
+  aspect-ratio: var(--shared-focus-ratio, 1.333);
+  overflow: hidden;
+  border: 1px solid rgb(202 218 245 / 74%);
+  border-radius: 5px;
+  background: #243451;
+  box-shadow: 0 3px 18px rgb(13 23 41 / 40%);
+  pointer-events: none;
+}
+
+.shared-focus img {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+}
+
+.shared-focus:not([data-region="image"])::after {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: var(--shared-focus-start);
+  inline-size: 33.33%;
+  background: linear-gradient(transparent 64%, rgb(129 195 251 / 18%));
+  box-shadow: inset 0 -2px #b9defe;
+  content: "";
+}
+
+.shared-focus[data-region="left"] { --shared-focus-start: 0%; }
+.shared-focus[data-region="center"] { --shared-focus-start: 33.33%; }
+.shared-focus[data-region="right"] { --shared-focus-start: 66.66%; }
+
+@media (max-width: 760px) {
+  .shared-focus {
+    inset-inline-start: 12px;
+    inset-block-start: 47%;
+    --shared-focus-width: clamp(64px, 21vw, 126px);
+  }
+}

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import wave
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from time import monotonic, perf_counter
 from typing import Literal, Protocol
 
 import httpx
+from pydantic import BaseModel, ConfigDict
 
 from app.character_profile import DEFAULT_CHARACTER_PROFILE, CharacterProfile
 from app.config import Settings
@@ -18,6 +21,7 @@ SpeechProviderName = Literal["voicevox"]
 SpeechViseme = Literal["a", "i", "u", "e", "o"]
 MAX_VISEME_SEGMENTS = 240
 MAX_PHRASE_BOUNDARIES = 64
+DEFAULT_SPEAKER_WARMUP_COOLDOWN_SECONDS = 180
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +52,23 @@ class SpeechTiming:
 class SpeechSynthesisResult:
     audio: bytes
     timing: SpeechTiming | None
+    metrics: SpeechSynthesisMetrics | None = None
+    rate_percent: int | None = None
+
+
+class SpeechRateAdjustment(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    percent: Literal[92, 108]
+    source: Literal["current", "approved"]
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechSynthesisMetrics:
+    warmup_wait_ms: float
+    query_ms: float
+    synthesis_ms: float
+    timing_ms: float
 
 
 class SpeechProviderError(RuntimeError):
@@ -68,6 +89,7 @@ class SpeechProvider(Protocol):
 
     async def synthesize(
         self, text: str, request_id: str, voice: VoiceSettings | None = None,
+        *, rate_adjustment: SpeechRateAdjustment | None = None,
     ) -> SpeechSynthesisResult: ...
 
 
@@ -79,6 +101,8 @@ class VoicevoxSpeechProvider:
         settings: Settings,
         transport: httpx.AsyncBaseTransport | None = None,
         profile: CharacterProfile = DEFAULT_CHARACTER_PROFILE,
+        *,
+        prewarm_default: bool = False,
     ) -> None:
         self.speaker_id = settings.voicevox_speaker_id
         self._base_url = settings.voicevox_base_url
@@ -87,6 +111,9 @@ class VoicevoxSpeechProvider:
         self._voice_profile = profile.voice
         self._client: httpx.AsyncClient | None = None
         self._voices: list[VoiceOption] | None = None
+        self._prewarm_default = prewarm_default
+        self._warmup_task: asyncio.Task[None] | None = None
+        self._last_warmup = -float("inf")
 
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[httpx.AsyncClient]:
@@ -101,6 +128,11 @@ class VoicevoxSpeechProvider:
         yield self._client
 
     async def aclose(self) -> None:
+        warmup, self._warmup_task = self._warmup_task, None
+        if warmup is not None and not warmup.done():
+            warmup.cancel()
+            await asyncio.gather(warmup, return_exceptions=True)
+        self._last_warmup = -float("inf")
         client, self._client = self._client, None
         if client is not None:
             await client.aclose()
@@ -126,11 +158,15 @@ class VoicevoxSpeechProvider:
                 except (httpx.HTTPError, TypeError, ValueError):
                     pass
         except (httpx.HTTPError, ValueError):
+            self._last_warmup = -float("inf")
             return SpeechHealth(
                 available=False,
                 engine_version=None,
                 message="VOICEVOX Engineへ接続できません。起動状態と接続先を確認してください。",
             )
+
+        if speaker_name:
+            self._schedule_default_warmup()
 
         return SpeechHealth(
             available=True,
@@ -140,6 +176,27 @@ class VoicevoxSpeechProvider:
             style_name=style_name,
             credit=f"VOICEVOX:{speaker_name}" if speaker_name else None,
         )
+
+    def _schedule_default_warmup(self) -> None:
+        if not self._prewarm_default or self._warmup_task and not self._warmup_task.done():
+            return
+        at = monotonic()
+        if at - self._last_warmup < DEFAULT_SPEAKER_WARMUP_COOLDOWN_SECONDS:
+            return
+        self._last_warmup = at
+        self._warmup_task = asyncio.create_task(self._initialize_default_speaker())
+
+    async def _initialize_default_speaker(self) -> None:
+        # Load the model, not an arbitrary conversation or even a sample WAV.
+        # Older engines may not offer this optional endpoint.
+        try:
+            async with self._connection() as client:
+                await client.post(
+                    "/initialize_speaker", params={"speaker": self.speaker_id, "skip_reinit": "true"},
+                    timeout=min(12., self._timeout),
+                )
+        except httpx.HTTPError:
+            pass
 
     async def list_voices(self) -> VoiceCatalog:
         try:
@@ -185,6 +242,7 @@ class VoicevoxSpeechProvider:
 
     async def synthesize(
         self, text: str, request_id: str, voice: VoiceSettings | None = None,
+        *, rate_adjustment: SpeechRateAdjustment | None = None,
     ) -> SpeechSynthesisResult:
         if voice is not None:
             if self._voices is None:
@@ -194,8 +252,24 @@ class VoicevoxSpeechProvider:
                     422, "unknown_voice", "選んだ声は利用できません。声の一覧を再接続してください。",
                 )
         speaker_id = voice.speaker_id if voice else self.speaker_id
+        profile_speed = self._voice_profile.speed_scale
+        speed = voice.speed_scale if voice else profile_speed
+        # An explicit speed slider wins over a persistent policy. A current-turn
+        # request can adjust it temporarily; never mutate the profile or the slider.
+        if rate_adjustment is not None and (
+            rate_adjustment.source == "current" or math.isclose(speed, profile_speed, rel_tol=0, abs_tol=1e-6)
+        ):
+            speed = max(0.6, min(1.6, speed * rate_adjustment.percent / 100))
+        warmup_wait_ms = 0.
+        warmup = self._warmup_task
+        if speaker_id == self.speaker_id and warmup is not None and not warmup.done():
+            warmup_started = perf_counter()
+            # A stopped utterance doesn't cancel a model load another request may need.
+            await asyncio.shield(warmup)
+            warmup_wait_ms = (perf_counter() - warmup_started) * 1000
         try:
             async with self._connection() as client:
+                query_started = perf_counter()
                 query_response = await client.post(
                     "/audio_query",
                     params={"text": prepare_speech_text(text), "speaker": speaker_id},
@@ -205,12 +279,14 @@ class VoicevoxSpeechProvider:
                 audio_query = query_response.json()
                 if not isinstance(audio_query, dict):
                     raise ValueError("VOICEVOX returned an invalid audio query.")
-                audio_query["speedScale"] = voice.speed_scale if voice else self._voice_profile.speed_scale
+                audio_query["speedScale"] = speed
                 audio_query["pitchScale"] = voice.pitch_scale if voice else self._voice_profile.pitch_scale
                 audio_query["intonationScale"] = (
                     voice.intonation_scale if voice else self._voice_profile.intonation_scale
                 )
 
+                query_ms = (perf_counter() - query_started) * 1000
+                synthesis_started = perf_counter()
                 audio_response = await client.post(
                     "/synthesis",
                     params={"speaker": speaker_id},
@@ -218,6 +294,7 @@ class VoicevoxSpeechProvider:
                     headers={"Accept": "audio/wav", "X-Client-Request-Id": request_id},
                 )
                 audio_response.raise_for_status()
+                synthesis_ms = (perf_counter() - synthesis_started) * 1000
         except httpx.TimeoutException as error:
             raise SpeechProviderError(
                 504,
@@ -256,14 +333,31 @@ class VoicevoxSpeechProvider:
                 "invalid_voicevox_audio",
                 "VOICEVOX Engineから有効なWAV音声が返りませんでした。",
             )
-        return SpeechSynthesisResult(audio=audio, timing=build_voicevox_timing(audio_query, audio))
+        timing_started = perf_counter()
+        timing = build_voicevox_timing(audio_query, audio)
+        return SpeechSynthesisResult(
+            audio=audio, timing=timing,
+            metrics=SpeechSynthesisMetrics(
+                warmup_wait_ms, query_ms, synthesis_ms, (perf_counter() - timing_started) * 1000,
+            ),
+            rate_percent=round(speed * 100),
+        )
 
 
 def build_speech_provider(
     settings: Settings,
     profile: CharacterProfile = DEFAULT_CHARACTER_PROFILE,
 ) -> SpeechProvider:
-    return VoicevoxSpeechProvider(settings, profile=profile)
+    return VoicevoxSpeechProvider(settings, profile=profile, prewarm_default=True)
+
+
+def speech_server_timing(metrics: SpeechSynthesisMetrics | None) -> str | None:
+    if metrics is None:
+        return None
+    return (
+        f"voice-warmup;dur={metrics.warmup_wait_ms:.1f}, voice-query;dur={metrics.query_ms:.1f}, "
+        f"voice-synthesis;dur={metrics.synthesis_ms:.1f}, voice-timing;dur={metrics.timing_ms:.1f}"
+    )
 
 
 def _find_speaker_details(payload: object, speaker_id: int) -> tuple[str | None, str | None]:

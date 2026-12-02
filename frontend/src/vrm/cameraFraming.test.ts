@@ -136,6 +136,26 @@ describe("camera-centered dialogue gaze", () => {
     expect(Math.abs(head.rotation.z)).toBeGreaterThan(0.05);
   });
 
+  it("eases state-specific gaze offsets without lagging the camera or the live shared anchor", () => {
+    const { controller, target, camera } = attach();
+    controller.update(1 / 60, stillMotion, noGesture);
+    const startingX = target.position.x;
+    controller.setState("thinking");
+    camera.position.y += .1;
+    controller.update(1 / 60, stillMotion, noGesture);
+    expect(target.position.x - startingX).toBeGreaterThan(-.06);
+    expect(target.position.x - startingX).toBeLessThan(-.02);
+    expect(target.position.y).toBeGreaterThan(camera.position.y);
+    expect(target.position.y - camera.position.y).toBeLessThan(.04);
+
+    const prior = target.position.x;
+    controller.setAmbientGaze(.22, 0);
+    controller.update(0, stillMotion, noGesture);
+    expect(target.position.x - prior).toBeCloseTo(.22 * .28);
+    controller.update(1, stillMotion, noGesture);
+    expect(target.position.x - camera.position.x).toBeCloseTo(-.24 + .22 * .28);
+  });
+
   it("keeps emotion, blink and lip-sync blending when looking at the camera", () => {
     const { controller, setValue } = attach();
     controller.setState("gentle");

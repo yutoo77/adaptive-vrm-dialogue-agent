@@ -23,7 +23,7 @@ import {
   WebGLRenderer,
   type Material,
 } from "three";
-import type { VRM } from "@pixiv/three-vrm";
+import { VRMHumanBoneName, type VRM } from "@pixiv/three-vrm";
 import type { SpeechViseme } from "../speech/types";
 import type { EmotionalContinuity } from "../dialogue/types";
 
@@ -42,14 +42,29 @@ import { clampCameraSettings } from "../utils/math";
 import { getCharacterStatePreset } from "./CharacterStatePresets";
 import { CharacterController } from "./CharacterController";
 import { measureNeutralEyeHeight, resolveCameraFraming } from "./cameraFraming";
+import { ExpressiveMotionController } from "./ExpressiveMotionController";
 import { FrameRateMeter } from "./FrameRateMeter";
 import { GazeMotionController } from "./GazeMotionController";
 import { IdleMotionController } from "./IdleMotionController";
 import { PerformanceMotionController } from "./PerformanceMotionController";
 import { disposeVRMModel, loadVRMModel, ModelLoadError } from "./modelLoader";
+import { StageDirector } from "./StageDirector";
+import type {
+  StageDeliveryCue, StageIntent, StageMotionName, StagePerformanceDirection, StagePreferences, StageSpeechClock,
+} from "./stagecraftTypes";
 
 export const DEFAULT_MODEL_PATH = "/models/private/character.vrm";
 export const MAX_MODEL_BYTES = 200 * 1024 * 1024;
+
+/** Opt-in, local diagnostics from submitted VRM frames; not a measure of perceived motion. */
+export interface RenderedStageSample {
+  readonly atMs: number;
+  readonly motion: StageMotionName | null;
+  readonly headYawDegrees: number | null;
+  readonly chestPitchDegrees: number | null;
+  readonly leftElbowRollDegrees: number | null;
+  readonly rightElbowRollDegrees: number | null;
+}
 
 export interface VRMViewerEvents {
   readonly onStateChange: (state: CharacterState) => void;
@@ -62,6 +77,7 @@ export interface VRMViewerEvents {
   readonly onError: (message: string) => void;
   readonly onFps: (fps: number) => void;
   readonly onReducedMotionChange: (enabled: boolean, mode: ReducedMotionMode) => void;
+  readonly onStageFrame?: (sample: RenderedStageSample) => void;
 }
 
 export class VRMViewer {
@@ -79,6 +95,8 @@ export class VRMViewer {
   private readonly idleMotion = new IdleMotionController();
   private readonly gazeMotion = new GazeMotionController();
   private readonly performanceMotion = new PerformanceMotionController();
+  private readonly expressiveMotion = new ExpressiveMotionController();
+  private readonly stageDirector = new StageDirector();
   private readonly resizeObserver: ResizeObserver;
   private readonly reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
   private currentVRM: VRM | null = null;
@@ -87,9 +105,13 @@ export class VRMViewer {
   private currentModelEyeHeight = 1.7 * 0.9;
   private cameraSettings: CameraSettings = DEFAULT_CAMERA_SETTINGS;
   private companionFraming = false;
+  private expressiveMotionEnabled = false;
+  private stagecraftEnabled = false;
+  private placeholderLean = 0;
   private animationFrameId: number | null = null;
   private loadGeneration = 0;
   private disposed = false;
+  private lastStageSampleAt = -Infinity;
   private reducedMotionMode: ReducedMotionMode = "system";
   private emotionalContinuity: EmotionalContinuity | null = null;
 
@@ -128,6 +150,7 @@ export class VRMViewer {
 
   public setState(state: CharacterState): void {
     this.performanceMotion.reset();
+    this.expressiveMotion.emphasize("none", 0);
     this.controller.setState(state);
   }
 
@@ -146,13 +169,103 @@ export class VRMViewer {
     this.idleMotion.setContinuityScale(continuity.motion_scale);
   }
 
-  public setSceneAttention(target: { readonly x: number; readonly y: number } | null): void {
+  public setSceneAttention(target: { readonly x: number; readonly y: number } | null, cueOwnsMotion = false): void {
     this.controller.setPointer(0, 0);
     this.gazeMotion.setAttention(target);
+    if (!this.companionFraming) {
+      this.expressiveMotion.setAttention(target);
+      this.stageDirector.setAttention(target, cueOwnsMotion);
+    }
+  }
+
+  public setExpressiveMotion(enabled: boolean): void {
+    this.expressiveMotionEnabled = enabled;
+    this.syncBodyMode();
+  }
+
+  public setStagecraftEnabled(enabled: boolean): void {
+    this.stagecraftEnabled = enabled;
+    this.syncBodyMode();
+  }
+
+  public setStageDirection(intent: StageIntent, intensity?: number, cue?: StageDeliveryCue): void {
+    this.stageDirector.setDirection(intent, intensity, cue);
+  }
+
+  public beginSpeechStageInterval(
+    id: number, direction: StagePerformanceDirection | null, durationMs: number, clock?: StageSpeechClock,
+  ): StageMotionName | null {
+    return this.stageDirector.beginSpeechInterval(id, direction, durationMs, this.controller.getState(), clock);
+  }
+
+  public endSpeechStageInterval(id: number): void {
+    this.stageDirector.endSpeechInterval(id);
+  }
+
+  public settleSpeechStage(): void {
+    this.stageDirector.settleSpeech();
+  }
+
+  public get speechIntervalPerformanceEnabled(): boolean {
+    return this.stageDirector.active;
+  }
+
+  public setStagePreferences(style: StagePreferences): void {
+    this.stageDirector.setPreferences(style);
+  }
+
+  public getStageMotion(): StageMotionName | null {
+    return this.stageDirector.motion;
+  }
+
+  public previewStageMotion(motion: StageMotionName, strength?: number): boolean {
+    return this.stageDirector.preview(motion, this.controller.getState(), strength);
+  }
+
+  public reactToNod(strength?: number): boolean {
+    return this.stageDirector.reactToNod(this.controller.getState(), strength);
+  }
+
+  private syncBodyMode(): void {
+    const enabled = this.expressiveMotionEnabled && !this.companionFraming;
+    this.expressiveMotion.setEnabled(enabled && !this.stagecraftEnabled);
+    this.stageDirector.setEnabled(enabled && this.stagecraftEnabled);
+  }
+
+  public setMotionStrength(strength: number): void {
+    this.expressiveMotion.setStrength(strength);
+  }
+
+  public setListening(listening: boolean): void {
+    this.expressiveMotion.setListening(listening && !this.companionFraming);
+    this.stageDirector.setListening(listening && !this.companionFraming);
+  }
+
+  public setQuietInput(state: "composing" | "recognizing" | null): void {
+    this.stageDirector.setQuietInput(this.companionFraming ? null : state);
+  }
+
+  public setSpeaking(speaking: boolean): void {
+    this.expressiveMotion.setSpeaking(speaking && !this.companionFraming);
+    this.stageDirector.setSpeaking(speaking && !this.companionFraming);
+  }
+
+  public reactToWave(strength?: number): boolean {
+    if (this.stageDirector.active) return this.stageDirector.reactToWave(this.controller.getState(), strength);
+    return this.expressiveMotion.reactToWave(this.controller.getState(), strength);
+  }
+
+  public cancelExpressiveMotion(): void {
+    this.performanceMotion.reset();
+    this.expressiveMotion.cancel();
+    this.stageDirector.cancel();
+    if (!this.companionFraming) this.gazeMotion.setAttention(null);
   }
 
   public returnToEmotionalBaseline(): void {
     this.performanceMotion.reset();
+    this.expressiveMotion.emphasize("none", 0);
+    this.stageDirector.finishTurn();
     const continuity = this.emotionalContinuity;
     if (!continuity || continuity.emotion === "neutral") {
       this.controller.setState("idle");
@@ -166,6 +279,8 @@ export class VRMViewer {
 
   public resetEmotionalContinuity(): void {
     this.emotionalContinuity = null;
+    this.expressiveMotion.cancel();
+    this.stageDirector.cancel();
     this.gazeMotion.reset();
     this.idleMotion.setContinuityScale(1);
     this.controller.setAmbientGaze(0, 0);
@@ -173,7 +288,12 @@ export class VRMViewer {
   }
 
   public playPerformanceGesture(gesture: PerformanceGesture, intensity: number): void {
+    if (this.stageDirector.active) {
+      this.stageDirector.onTimedCue(gesture, intensity, this.controller.getState());
+      return;
+    }
     this.performanceMotion.start(gesture, intensity);
+    this.expressiveMotion.emphasize(gesture, intensity);
   }
 
   public setReducedMotionMode(mode: ReducedMotionMode): boolean {
@@ -211,6 +331,7 @@ export class VRMViewer {
 
   public setCompanionFraming(enabled: boolean): void {
     this.companionFraming = enabled;
+    this.syncBodyMode();
     this.ambientLight.intensity = enabled ? 2.35 : 1.15;
     this.keyLight.intensity = enabled ? 4.25 : 2.15;
     this.rimLight.intensity = enabled ? 2.25 : 1.1;
@@ -218,8 +339,13 @@ export class VRMViewer {
     this.applyFraming();
   }
 
-  public async loadDefaultModel(): Promise<void> {
-    await this.loadFromUrl(DEFAULT_MODEL_PATH, true);
+  public async loadDefaultModel(startupBarrier?: Promise<unknown>): Promise<void> {
+    if (startupBarrier) {
+      const generation = this.loadGeneration;
+      await startupBarrier;
+      if (generation !== this.loadGeneration) return;
+    }
+    if (!this.disposed) await this.loadFromUrl(DEFAULT_MODEL_PATH, true);
   }
 
   public async loadFile(file: File): Promise<void> {
@@ -373,6 +499,8 @@ export class VRMViewer {
   }
 
   private replaceModel(vrm: VRM): void {
+    this.expressiveMotion.cancel();
+    this.stageDirector.cancel();
     this.controller.detachVRM();
     if (this.currentVRM) disposeVRMModel(this.currentVRM);
 
@@ -439,6 +567,8 @@ export class VRMViewer {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
     this.camera.aspect = width / height;
+    this.expressiveMotion.setViewAspect(this.camera.aspect);
+    this.stageDirector.setViewAspect(this.camera.aspect);
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height, false);
@@ -452,30 +582,65 @@ export class VRMViewer {
       if (this.disposed) return;
       this.animationFrameId = requestAnimationFrame(animate);
       this.timer.update(timestamp);
-      const delta = Math.min(this.timer.getDelta(), 0.05);
-      const preset = getCharacterStatePreset(this.controller.getState());
-      const motion = this.idleMotion.update(delta, preset.motion);
-      const gaze = this.gazeMotion.update(delta);
-      const performance = this.performanceMotion.update(delta);
-      this.controller.setAmbientGaze(gaze.offsetX, gaze.offsetY);
-
-      if (this.currentVRM) {
-        this.controller.update(delta, motion, performance);
-        this.currentVRM.update(delta);
-      } else {
-        this.placeholder.rotation.y = motion.swayAngle * 0.8;
-        this.placeholder.position.y = this.cameraSettings.modelOffset + motion.breathOffset;
-      }
-
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame(this.timer.getDelta());
       const fps = this.frameRate.sample(timestamp);
       if (fps !== null) this.events.onFps(fps);
     };
     this.animationFrameId = requestAnimationFrame(animate);
   }
 
+  private renderFrame(elapsed: number): void {
+    const delta = Math.min(elapsed, 0.05);
+    const state = this.controller.getState();
+    const preset = getCharacterStatePreset(state);
+    const motion = this.idleMotion.update(delta, preset.motion);
+    const gaze = this.gazeMotion.update(delta);
+    const performance = this.performanceMotion.update(delta);
+    const classic = this.expressiveMotion.update(elapsed, state);
+    const stage = this.stageDirector.update(elapsed, state);
+    const expressive = stage ?? classic;
+    const attentionScale = this.stageDirector.attentionFactor;
+    const ambientScale = this.stageDirector.ambientGazeScale;
+    this.controller.setAmbientGaze(
+      (gaze.offsetX * ambientScale + this.stageDirector.compositionalGazeX) * attentionScale,
+      (gaze.offsetY * ambientScale + this.stageDirector.compositionalGazeY) * attentionScale,
+    );
+
+    if (this.currentVRM) {
+      this.controller.update(delta, motion, performance, expressive, stage !== null);
+      this.currentVRM.update(delta);
+    } else {
+      this.placeholder.rotation.y = motion.swayAngle * 0.8;
+      const lean = (expressive?.chestRoll ?? 0) + (expressive?.headRoll ?? 0) * 0.35;
+      this.placeholderLean += (lean - this.placeholderLean) * (1 - Math.exp(-6.5 * delta));
+      this.placeholder.rotation.z = this.placeholderLean;
+      this.placeholder.position.y = this.cameraSettings.modelOffset + motion.breathOffset;
+    }
+    this.renderer.render(this.scene, this.camera);
+    if (this.events.onStageFrame && stage && this.currentVRM && !document.hidden) this.sampleRenderedStage(this.currentVRM);
+  }
+
+  private sampleRenderedStage(vrm: VRM): void {
+    const atMs = performance.now();
+    if (atMs - this.lastStageSampleAt < 33) return;
+    this.lastStageSampleAt = atMs;
+    const angle = (node: Object3D | null, axis: "x" | "y" | "z"): number | null => {
+      const radians = node?.rotation[axis];
+      return radians === undefined || !Number.isFinite(radians) ? null : MathUtils.radToDeg(radians);
+    };
+    const humanoid = vrm.humanoid;
+    this.events.onStageFrame?.({
+      atMs, motion: this.stageDirector.motion,
+      headYawDegrees: angle(humanoid.getNormalizedBoneNode(VRMHumanBoneName.Head), "y"),
+      chestPitchDegrees: angle(humanoid.getNormalizedBoneNode(VRMHumanBoneName.Chest), "x"),
+      leftElbowRollDegrees: angle(humanoid.getNormalizedBoneNode(VRMHumanBoneName.LeftLowerArm), "z"),
+      rightElbowRollDegrees: angle(humanoid.getNormalizedBoneNode(VRMHumanBoneName.RightLowerArm), "z"),
+    });
+  }
+
   private readonly handleVisibilityChange = (): void => {
     this.frameRate.reset();
+    if (document.hidden) this.cancelExpressiveMotion();
   };
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
@@ -497,6 +662,8 @@ export class VRMViewer {
     this.idleMotion.setReducedMotion(enabled);
     this.gazeMotion.setReducedMotion(enabled);
     this.performanceMotion.setReducedMotion(enabled);
+    this.expressiveMotion.setReducedMotion(enabled);
+    this.stageDirector.setReducedMotion(enabled);
     this.events.onReducedMotionChange(enabled, this.reducedMotionMode);
   }
 }

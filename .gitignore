@@ -26,8 +26,11 @@ htmlcov/
 frontend/public/models/private/*
 !frontend/public/models/private/.gitignore
 *.vrm
+*.task
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
 coverage/
+*.dpapi
+experience-validation-v1.sqlite3*

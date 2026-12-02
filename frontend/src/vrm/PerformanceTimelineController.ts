@@ -7,6 +7,8 @@ export interface PerformanceTimelineOutput {
   readonly preparePerformance: (plan: PerformancePlan) => void;
   readonly playGesture: (gesture: PerformanceGesture, intensity: number) => void;
   readonly returnToBaseline: () => void;
+  readonly onSpeechCompleted?: () => void;
+  readonly speechIntervalPerformanceEnabled?: () => boolean;
   readonly reportPhase?: (phase: PerformanceTimelinePhase, cueIndex?: number, cueTotal?: number) => void;
 }
 
@@ -34,6 +36,12 @@ export class PerformanceTimelineController {
     if (event.type === "started") {
       if (this.plan) {
         this.output.preparePerformance(this.plan);
+        // Playback-bound cues already own the body stage. Keep the persistent
+        // emotion and phase, but don't overlay approximate whole-reply timers.
+        if (event.intervalCues && (this.output.speechIntervalPerformanceEnabled?.() ?? true)) {
+          this.output.reportPhase?.("speaking");
+          return;
+        }
         this.output.playGesture(this.plan.gesture, this.plan.intensity);
         this.output.reportPhase?.("speaking");
         let previousCueTimeMs = 0;
@@ -56,6 +64,7 @@ export class PerformanceTimelineController {
 
     this.clearCueTimers();
     if (event.type === "completed") {
+      this.output.onSpeechCompleted?.();
       this.output.reportPhase?.("lingering");
       const lingerMs = performanceLingerMs(this.plan);
       this.idleTimer = globalThis.setTimeout(() => {

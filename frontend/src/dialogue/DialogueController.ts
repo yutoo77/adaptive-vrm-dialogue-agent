@@ -4,12 +4,18 @@ import {
   type PerformancePlan,
 } from "../types/character";
 import { DialogueApiError } from "./DialogueClient";
+import type { AdaptivePolicy, SpeechStageCue } from "./AdaptiveStage";
+import type { SpeechRateAdjustment } from "../speech/types";
 import type {
+  AIContextTrace,
   DialogueCancellationResponse,
   DialogueHealth,
+  DialogueOptions,
   DialogueResponse,
   DialogueRole,
   EmotionalContinuity,
+  MemoryCandidate,
+  MemoryWriteOptions,
   PersistentMemoryClearResponse,
   PersistentMemoryDeleteResponse,
   PersistentMemoryItem,
@@ -17,6 +23,7 @@ import type {
   PersistentMemoryMutationResponse,
   ResponseStyle,
   SessionResetResponse,
+  SharedDecisionDraft,
 } from "./types";
 
 export interface DialogueGateway {
@@ -26,6 +33,7 @@ export interface DialogueGateway {
     sessionId: string,
     responseStyle: ResponseStyle,
     signal?: AbortSignal,
+    options?: DialogueOptions,
   ) => Promise<DialogueResponse>;
   readonly streamMessage?: (
     message: string,
@@ -33,15 +41,27 @@ export interface DialogueGateway {
     responseStyle: ResponseStyle,
     onTextDelta: (delta: string) => void,
     signal?: AbortSignal,
+    options?: DialogueOptions,
+    onStageCue?: (cue: SpeechStageCue) => void,
+    onSpeechCadence?: (gapMs: number, adjustment?: SpeechRateAdjustment) => void,
+    onTurnStagePolicy?: (policy: AdaptivePolicy) => void,
   ) => Promise<DialogueResponse>;
   readonly cancelActiveDialogue: (sessionId: string) => Promise<DialogueCancellationResponse>;
   readonly resetSession: (sessionId: string, signal?: AbortSignal) => Promise<SessionResetResponse>;
   readonly listMemories: (signal?: AbortSignal) => Promise<PersistentMemoryListResponse>;
-  readonly createMemory: (content: string, signal?: AbortSignal) => Promise<PersistentMemoryMutationResponse>;
+  readonly createMemory: (
+    content: string,
+    signal?: AbortSignal,
+    options?: MemoryWriteOptions,
+  ) => Promise<PersistentMemoryMutationResponse>;
+  readonly createSharedDecision: (
+    draft: SharedDecisionDraft, signal?: AbortSignal,
+  ) => Promise<PersistentMemoryMutationResponse>;
   readonly updateMemory: (
     memoryId: string,
     content: string,
     signal?: AbortSignal,
+    options?: MemoryWriteOptions,
   ) => Promise<PersistentMemoryMutationResponse>;
   readonly deleteMemory: (memoryId: string, signal?: AbortSignal) => Promise<PersistentMemoryDeleteResponse>;
   readonly clearMemories: (signal?: AbortSignal) => Promise<PersistentMemoryClearResponse>;
@@ -51,6 +71,8 @@ export interface SpeechOutput {
   readonly speak: (text: string, performance?: PerformancePlan, onStarted?: () => void) => void;
   readonly beginStreaming?: (onStarted?: () => void) => void;
   readonly appendStreamingText?: (delta: string) => void;
+  readonly appendStreamingCue?: (cue: SpeechStageCue) => void;
+  readonly setSpeechCadence?: (gapMs: number, adjustment?: SpeechRateAdjustment) => void;
   readonly completeStreaming?: (finalText: string, performance?: PerformancePlan) => void;
   readonly toggle: () => void;
   readonly stop: () => void;
@@ -60,6 +82,8 @@ export interface SpeechOutput {
 
 export interface DialogueCallbacks {
   readonly onConnectionChange: (health: DialogueHealth | null, errorMessage?: string) => void;
+  readonly onConnectionCheck?: (checking: boolean) => void;
+  readonly onRejectedDraft?: (message: string) => void;
   readonly onMessage: (role: DialogueRole, text: string) => void;
   readonly onPartialAssistantMessage?: (text: string) => void;
   readonly onCompleteAssistantMessage?: (text: string) => void;
@@ -67,6 +91,8 @@ export interface DialogueCallbacks {
   readonly onBusyChange: (busy: boolean) => void;
   readonly onCharacterState: (state: CharacterState) => void;
   readonly onPerformancePlan?: (performance: PerformancePlan) => void;
+  readonly onTurnCommitted?: (response: DialogueResponse, userMessage: string) => void;
+  readonly onTurnStagePolicy?: (policy: AdaptivePolicy) => void;
   readonly onContinuityChange?: (continuity: EmotionalContinuity) => void;
   readonly onError: (message: string) => void;
   readonly onClearError: () => void;
@@ -77,6 +103,10 @@ export interface DialogueCallbacks {
   readonly onPersistentMemoriesChange?: (items: readonly PersistentMemoryItem[]) => void;
   readonly onPersistentMemoryBusyChange?: (busy: boolean) => void;
   readonly onMemoryNotice?: (message: string) => void;
+  readonly onMemoryError?: (message: string | null) => void;
+  readonly onMemoryCandidate?: (candidate: MemoryCandidate) => void;
+  readonly onMemoryCandidateReviewed?: (candidate: MemoryCandidate) => void;
+  readonly onAIContext?: (trace: AIContextTrace | null) => void;
   readonly onCancelled?: () => void;
   readonly onConversationReset?: () => void;
 }
@@ -85,9 +115,38 @@ export type ResponseTimingStage = "first-text" | "text-complete" | "speech-start
 
 type SessionIdFactory = () => string;
 
+const REJECTED_BEFORE_COMMIT = new Set([
+  "dialogue_provider_changed", "local_engine_offline", "local_model_missing", "local_engine_busy",
+  "local_timeout", "local_invalid_response", "local_generation_failed",
+]);
+const UNCERTAIN_CONNECTION = new Set(["backend_connection_lost", "backend_unavailable", "incomplete_stream", "client_timeout"]);
+const STARTUP_RETRY_DELAY_MS = 350;
+
+function isTransientStartupFailure(error: unknown): boolean {
+  return error instanceof DialogueApiError && (error.code === "backend_connection_lost" || error.code === "client_timeout"
+    || (error.code === "backend_unavailable" && [502, 503, 504].includes(error.status ?? 0)));
+}
+
+function waitForStartupRetry(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return; }
+    const abort = (): void => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, STARTUP_RETRY_DELAY_MS);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function rejectedBeforeCommit(code: string | null): boolean {
+  return code !== null && REJECTED_BEFORE_COMMIT.has(code);
+}
+
 export class DialogueController {
   private health: DialogueHealth | null = null;
   private requestController: AbortController | null = null;
+  private connectionController: AbortController | null = null;
   private idleTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private busy = false;
   private memoryBusy = false;
@@ -96,6 +155,9 @@ export class DialogueController {
   private cancellationRequest: Promise<DialogueCancellationResponse> | null = null;
   private sessionId: string;
   private responseStyle: ResponseStyle = "balanced";
+  private options: DialogueOptions = {};
+  private reflectionEnabled = false;
+  private experienceReflectionEnabled = false;
 
   public constructor(
     private readonly gateway: DialogueGateway,
@@ -106,19 +168,30 @@ export class DialogueController {
     this.sessionId = this.createSessionId();
   }
 
-  public async initialize(): Promise<void> {
+  public async initialize(reconnect = false): Promise<void> {
+    if (this.disposed || this.connectionController || this.busy || this.memoryBusy) return;
     const controller = new AbortController();
-    this.requestController = controller;
+    this.connectionController = controller;
+    this.callbacks.onConnectionCheck?.(true);
     try {
-      this.health = await this.gateway.getHealth(controller.signal);
+      try {
+        this.health = await this.gateway.getHealth(controller.signal);
+      } catch (error: unknown) {
+        if (reconnect || controller.signal.aborted || !isTransientStartupFailure(error)) throw error;
+        // The read-only health check can race backend startup; never retry a dialogue or a setting error here.
+        await waitForStartupRetry(controller.signal);
+        this.health = await this.gateway.getHealth(controller.signal);
+      }
       if (!this.disposed) {
         this.callbacks.onConnectionChange(this.health);
-        this.callbacks.onMemoryChange?.(0, this.health.session_memory_max_turns);
-        this.callbacks.onSummaryChange?.(false);
+        if (!reconnect) {
+          this.callbacks.onMemoryChange?.(0, this.health.session_memory_max_turns);
+          this.callbacks.onSummaryChange?.(false);
+        }
         try {
-          await this.loadPersistentMemories(controller.signal);
+          if (this.health.persistent_memory_enabled) await this.loadPersistentMemories(controller.signal);
         } catch (error: unknown) {
-          this.callbacks.onError(this.getPublicError(error));
+          if (!this.disposed) this.callbacks.onError(this.getPublicError(error));
         }
       }
     } catch (error: unknown) {
@@ -126,20 +199,44 @@ export class DialogueController {
       this.health = null;
       this.callbacks.onConnectionChange(null, this.getPublicError(error));
     } finally {
-      if (this.requestController === controller) this.requestController = null;
+      if (this.connectionController === controller) this.connectionController = null;
+      if (!this.disposed) this.callbacks.onConnectionCheck?.(false);
     }
   }
 
-  public send(rawMessage: string): boolean {
+  public send(
+    rawMessage: string, sharedImage?: DialogueOptions["visual_context"],
+    extras?: Pick<DialogueOptions, "timed_stage_cues" | "deep_reasoning" | "proactive" | "unavailable_visual_reference">,
+  ): boolean {
     const message = rawMessage.trim();
-    if (!message || message.length > 1000 || this.busy || this.disposed) return false;
+    if (!message || message.length > 1000 || this.busy || this.disposed || this.connectionController) return false;
     if (this.health?.status !== "ready") {
       this.callbacks.onError("Backendへ接続できていません。起動状態またはAPI設定を確認してください。");
       return false;
     }
 
-    void this.performSend(message, this.responseStyle);
+    const options = {
+      ...this.options,
+      ...extras,
+      expected_provider: this.health.provider,
+      ...(sharedImage ? { visual_context: sharedImage } : {}),
+      ...(this.reflectionEnabled ? { reflect_after_turn: true } : {}),
+      ...(this.experienceReflectionEnabled ? { experience_reflection: true } : {}),
+    };
+    void this.performSend(message, this.responseStyle, options);
     return true;
+  }
+
+  public setReflectionEnabled(enabled: boolean): void {
+    this.reflectionEnabled = enabled;
+  }
+
+  public setExperienceReflectionEnabled(enabled: boolean): void {
+    this.experienceReflectionEnabled = enabled;
+  }
+
+  public getSessionId(): string {
+    return this.sessionId;
   }
 
   public cancelResponse(): boolean {
@@ -174,9 +271,13 @@ export class DialogueController {
     return true;
   }
 
+  public setDialogueOptions(options: DialogueOptions): void {
+    this.options = { ...options };
+  }
+
   public resetConversation(): boolean {
-    if (this.busy || this.disposed) return false;
-    if (this.health?.status !== "ready") {
+    if (this.busy || this.disposed || this.connectionController) return false;
+    if (!this.health) {
       this.callbacks.onError("Backendへ接続できていないため、新しい会話を開始できません。");
       return false;
     }
@@ -184,23 +285,61 @@ export class DialogueController {
     return true;
   }
 
-  public addPersistentMemory(rawContent: string): boolean {
+  public addPersistentMemory(rawContent: string, options?: MemoryWriteOptions): boolean {
     const content = rawContent.trim();
     if (!content || content.length > 500 || !this.canMutateMemory()) return false;
+    void this.performMemoryMutation(async (signal) => {
+      const result = await this.gateway.createMemory(content, signal, options);
+      return result.created ? "長期記憶へ追加しました。" : "同じ内容がすでに保存されています。";
+    });
+    return true;
+  }
+
+  public async saveSharedDecision(draft: SharedDecisionDraft): Promise<boolean | null> {
+    if (this.options.use_persistent_memory === false || !this.canMutateMemory()) return null;
+    let created: boolean | null = null;
+    await this.performMemoryMutation(async (signal) => {
+      const saved = await this.gateway.createSharedDecision(draft, signal);
+      created = saved.created;
+      return saved.created ? "選んだ理由を記憶しました。" : "同じ選択と理由がすでに保存されています。";
+    });
+    return created;
+  }
+
+  public updatePersistentMemory(memoryId: string, rawContent: string, options?: MemoryWriteOptions): boolean {
+    const content = rawContent.trim();
+    if (!isMemoryId(memoryId) || !content || content.length > 500 || !this.canMutateMemory()) return false;
     void this.performMemoryMutation(
-      (signal) => this.gateway.createMemory(content, signal),
-      "長期記憶へ追加しました。",
+      (signal) => this.gateway.updateMemory(memoryId, content, signal, options),
+      "長期記憶を更新しました。",
     );
     return true;
   }
 
-  public updatePersistentMemory(memoryId: string, rawContent: string): boolean {
+  public approveMemoryCandidate(
+    candidate: MemoryCandidate,
+    rawContent: string,
+    replacementId?: string,
+  ): boolean {
     const content = rawContent.trim();
-    if (!isMemoryId(memoryId) || !content || content.length > 500 || !this.canMutateMemory()) return false;
-    void this.performMemoryMutation(
-      (signal) => this.gateway.updateMemory(memoryId, content, signal),
-      "長期記憶を更新しました。",
-    );
+    const replacement = candidate.conflicts.find(({ id }) => id === replacementId);
+    if (!content || content.length > 500 || (replacementId && !replacement) || !this.canMutateMemory()) {
+      return false;
+    }
+    const { kind, facet } = candidate;
+    void this.performMemoryMutation(async (signal) => {
+      const result = replacement
+        ? await this.gateway.updateMemory(replacement.id, content, signal, {
+            kind, facet, expected_revision: replacement.revision,
+          })
+        : await this.gateway.createMemory(content, signal, { kind, facet });
+      if (!this.disposed) this.callbacks.onMemoryCandidateReviewed?.(candidate);
+      return replacement
+        ? "選んだ記憶を更新しました。"
+        : result.created
+          ? "承認した内容を長期記憶へ追加しました。"
+          : "同じ内容がすでに保存されています。";
+    });
     return true;
   }
 
@@ -224,11 +363,12 @@ export class DialogueController {
 
   public refreshPersistentMemories(): boolean {
     if (!this.canMutateMemory()) return false;
-    void this.performMemoryMutation(async (signal) => this.gateway.listMemories(signal), null);
+    void this.performMemoryMutation(async () => undefined);
     return true;
   }
 
   public dispose(): void {
+    this.connectionController?.abort();
     this.disposed = true;
     this.requestController?.abort();
     this.requestController = null;
@@ -236,7 +376,7 @@ export class DialogueController {
     this.clearIdleTimer();
   }
 
-  private async performSend(message: string, responseStyle: ResponseStyle): Promise<void> {
+  private async performSend(message: string, responseStyle: ResponseStyle, options: DialogueOptions): Promise<void> {
     const startedAt = performance.now();
     this.busy = true;
     this.speechOutput?.stop();
@@ -283,12 +423,29 @@ export class DialogueController {
             responseStyle,
             receiveTextDelta,
             controller.signal,
+            options,
+            (cue) => {
+              if (!this.disposed && !this.cancelRequested) streamingSpeech?.appendStreamingCue?.(cue);
+            },
+            streamingSpeech?.setSpeechCadence && ((gapMs, adjustment) => {
+              if (!this.disposed && !this.cancelRequested && this.requestController === controller && !controller.signal.aborted) {
+                if (adjustment && this.options.adaptive_context === true) streamingSpeech.setSpeechCadence?.(gapMs, adjustment);
+                else if (gapMs > 0) streamingSpeech.setSpeechCadence?.(gapMs);
+              }
+            }),
+            (policy) => {
+              if (!firstTextObserved && !this.disposed && !this.cancelRequested && !controller.signal.aborted
+                && this.requestController === controller && this.options.adaptive_context === true) {
+                this.callbacks.onTurnStagePolicy?.(policy);
+              }
+            },
           )
         : await this.gateway.sendMessage(
             message,
             this.sessionId,
             responseStyle,
             controller.signal,
+            options,
       );
       if (this.disposed) return;
       if (this.cancelRequested && await this.finishCancellation()) return;
@@ -299,6 +456,8 @@ export class DialogueController {
       this.callbacks.onResponseTiming?.("text-complete", textCompleteMs);
       this.callbacks.onMemoryChange?.(response.memory_turns, response.memory_max_turns);
       this.callbacks.onSummaryChange?.(response.session_summary_available);
+      this.callbacks.onAIContext?.(response.ai_context ?? null);
+      if (response.memory_candidate) this.callbacks.onMemoryCandidate?.(response.memory_candidate);
       if (this.callbacks.onCompleteAssistantMessage) {
         this.callbacks.onCompleteAssistantMessage(response.reply);
       } else {
@@ -314,6 +473,7 @@ export class DialogueController {
       }
       if (this.cancelRequested && await this.finishCancellation()) return;
       this.callbacks.onContinuityChange?.(response.continuity);
+      this.callbacks.onTurnCommitted?.(response, message);
       this.callbacks.onCharacterState(performanceEmotionToState(response.performance.emotion));
       this.callbacks.onPerformancePlan?.(response.performance);
       if (this.speechOutput) {
@@ -336,7 +496,23 @@ export class DialogueController {
       }
       streamingSpeech?.discard();
       this.callbacks.onDiscardPartialAssistantMessage?.();
-      this.callbacks.onError(this.getPublicError(error));
+      let messageForUser = this.getPublicError(error);
+      if (!responseFinalized && error instanceof DialogueApiError && error.code && UNCERTAIN_CONNECTION.has(error.code)) {
+        this.health = null;
+        messageForUser = "返答を受け取れませんでした。送信済みか確認できないため、自動では送り直しません。";
+        this.callbacks.onConnectionChange(null, messageForUser);
+      }
+      if (!responseFinalized && error instanceof DialogueApiError && rejectedBeforeCommit(error.code)) {
+        this.callbacks.onRejectedDraft?.(message);
+        if (error.code === "dialogue_provider_changed") {
+          this.health = null;
+          this.callbacks.onConnectionChange(null, messageForUser);
+        } else if (this.health && (error.code === "local_engine_offline" || error.code === "local_model_missing")) {
+          this.health = { ...this.health, status: "configuration_error", message: messageForUser };
+          this.callbacks.onConnectionChange(this.health);
+        }
+      }
+      this.callbacks.onError(messageForUser);
       this.callbacks.onCharacterState("error");
       this.idleTimer = globalThis.setTimeout(() => {
         if (!this.disposed && !this.busy) this.callbacks.onCharacterState("idle");
@@ -413,8 +589,8 @@ export class DialogueController {
   }
 
   private canMutateMemory(): boolean {
-    if (this.busy || this.memoryBusy || this.disposed) return false;
-    if (this.health?.status !== "ready") {
+    if (this.busy || this.memoryBusy || this.disposed || this.connectionController) return false;
+    if (this.health?.persistent_memory_enabled !== true) {
       this.callbacks.onError("Backendへ接続できていないため、長期記憶を変更できません。");
       return false;
     }
@@ -423,23 +599,36 @@ export class DialogueController {
 
   private async performMemoryMutation(
     mutation: (signal: AbortSignal) => Promise<unknown>,
-    notice: string | null,
+    notice: string | null = null,
   ): Promise<void> {
     this.memoryBusy = true;
     this.callbacks.onPersistentMemoryBusyChange?.(true);
     this.callbacks.onClearError();
+    this.callbacks.onMemoryError?.(null);
     const controller = new AbortController();
     try {
-      await mutation(controller.signal);
+      const result = await mutation(controller.signal);
       if (this.disposed) return;
-      await this.loadPersistentMemories(controller.signal);
-      if (notice) this.callbacks.onMemoryNotice?.(notice);
+      const successNotice = notice ?? (typeof result === "string" ? result : null);
+      if (successNotice) this.callbacks.onMemoryNotice?.(successNotice);
+      try {
+        await this.loadPersistentMemories(controller.signal);
+      } catch (error: unknown) {
+        if (!this.disposed) this.reportMemoryError(
+          successNotice ? "保存済みの記憶一覧を更新できませんでした。「再読込」をお試しください。" : this.getPublicError(error),
+        );
+      }
     } catch (error: unknown) {
-      if (!this.disposed) this.callbacks.onError(this.getPublicError(error));
+      if (!this.disposed) this.reportMemoryError(this.getPublicError(error));
     } finally {
       this.memoryBusy = false;
       if (!this.disposed) this.callbacks.onPersistentMemoryBusyChange?.(false);
     }
+  }
+
+  private reportMemoryError(message: string): void {
+    if (this.callbacks.onMemoryError) this.callbacks.onMemoryError(message);
+    else this.callbacks.onError(message);
   }
 
   private async loadPersistentMemories(signal?: AbortSignal): Promise<void> {
@@ -463,6 +652,8 @@ export class DialogueController {
 interface StreamingSpeechOutput {
   readonly beginStreaming: (onStarted?: () => void) => void;
   readonly appendStreamingText: (delta: string) => void;
+  readonly appendStreamingCue?: (cue: SpeechStageCue) => void;
+  readonly setSpeechCadence?: (gapMs: number, adjustment?: SpeechRateAdjustment) => void;
   readonly completeStreaming: (finalText: string, performance?: PerformancePlan) => void;
   readonly discard: () => void;
 }
@@ -483,6 +674,8 @@ function resolveStreamingSpeech(
   return {
     beginStreaming: (onStarted) => speechOutput.beginStreaming?.(onStarted),
     appendStreamingText: (delta) => speechOutput.appendStreamingText?.(delta),
+    appendStreamingCue: (cue) => speechOutput.appendStreamingCue?.(cue),
+    ...(speechOutput.setSpeechCadence && { setSpeechCadence: (...args) => speechOutput.setSpeechCadence?.(...args) }),
     completeStreaming: (finalText, performance) => speechOutput.completeStreaming?.(finalText, performance),
     discard: () => speechOutput.discard?.(),
   };

@@ -131,6 +131,7 @@
 
 #dialogue-workspace .stage-settings-button,
 #dialogue-workspace #history-open,
+#dialogue-workspace #vision-open,
 #dialogue-workspace #conversation-reset {
   position: relative;
   display: inline-flex;
@@ -146,6 +147,7 @@
 
 #dialogue-workspace .stage-settings-button:hover,
 #dialogue-workspace #history-open:hover,
+#dialogue-workspace #vision-open:hover,
 #dialogue-workspace #conversation-reset:hover:not(:disabled) {
   color: #fff;
   background: #3e5274;
@@ -345,6 +347,18 @@
   padding: 0 5px;
 }
 
+#dialogue-workspace #living-offer-use {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+#dialogue-workspace #living-offer-pause {
+  flex-shrink: 0;
+}
+
 #dialogue-workspace .response-style-control,
 #dialogue-workspace .speech-control {
   color: #243651;
@@ -400,6 +414,36 @@
   margin-top: 5px;
   border-radius: 4px;
 }
+
+.dialogue-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  align-items: center;
+}
+
+#dialogue-workspace .dialogue-recovery .dialogue-error {
+  flex: 1 1 145px;
+}
+
+.dialogue-recovery button {
+  min-height: 44px;
+  margin-left: auto;
+}
+
+.fatal-panel.avatar-fallback {
+  inset: 24% 12% auto;
+  justify-self: center;
+  max-width: 350px;
+  padding: 15px 18px;
+  border: 0;
+  color: #fff8ec;
+  background: rgb(20 33 53 / 82%);
+  pointer-events: none;
+}
+
+.avatar-fallback strong, .avatar-fallback p { color: inherit; }
+.avatar-fallback p { margin: 5px 0 0; }
 
 #dialogue-workspace :is(.voice-input-status, .speech-status) {
   padding-block: 2px;

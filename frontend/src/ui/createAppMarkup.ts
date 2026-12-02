@@ -90,6 +90,9 @@ export function createAppMarkup(): string {
                 <p class="connection-status"><small id="dialogue-provider" class="dialogue-provider" data-status="offline" aria-describedby="dialogue-privacy">確認中</small><span id="dialogue-provider-note"></span></p>
               </div>
               <div class="conversation-actions">
+                <button id="vision-open" class="vision-trigger quiet-button" type="button" aria-haspopup="dialog" aria-controls="vision-dialog">
+                  <img id="vision-thumbnail" alt="" hidden /><span id="vision-open-label">見せる</span>
+                </button>
                 <button id="conversation-reset" class="conversation-reset quiet-button" type="button" aria-label="新しい会話" title="新しい会話" disabled>
                   ${icon("newConversation")}<span class="conversation-reset-label">新しい会話</span>
                 </button>
@@ -128,8 +131,15 @@ export function createAppMarkup(): string {
               <button id="dialogue-submit" class="send-button" type="submit" data-mode="send" aria-label="送信" title="送信" disabled>${icon("send")}</button>
             </form>
             </div>
+            <div id="living-offer" class="composer-tools" hidden>
+              <button id="living-offer-use" class="quiet-button" type="button">前の話の続きを話す</button>
+              <button id="living-offer-pause" class="quiet-button" type="button">いまはいい</button>
+            </div>
             <p id="composer-hint" class="composer-hint">Enterで送信<span aria-hidden="true"> · </span>Shift + Enterで改行</p>
-            <p id="dialogue-error" class="dialogue-error" role="alert" hidden></p>
+            <div id="dialogue-recovery" class="dialogue-recovery" hidden>
+              <p id="dialogue-error" class="dialogue-error" role="alert" hidden></p>
+              <button id="dialogue-reconnect" class="quiet-button" type="button" hidden>再接続</button>
+            </div>
             <div id="voice-input-status" class="voice-input-status" data-voice-input-state="checking" role="status">
               <span class="voice-input-status-dot" aria-hidden="true"></span>
               <p id="voice-input-status-summary">音声入力を確認しています</p>
@@ -146,6 +156,70 @@ export function createAppMarkup(): string {
       </main>
 
       <main id="experience-workspace" role="tabpanel" aria-labelledby="mode-experience" hidden></main>
+
+      <dialog id="vision-dialog" class="settings-dialog vision-dialog" aria-labelledby="vision-title">
+        <header class="settings-header">
+          <h2 id="vision-title">しずくに見せる</h2>
+          <button id="vision-close" class="quiet-button" type="button" autofocus>閉じる</button>
+        </header>
+        <div class="vision-body">
+          <label class="voice-auto-stop-row"><input type="checkbox" id="expressive-motion" />しぐさを豊かに</label>
+          <section class="settings-section stagecraft-controls" id="stagecraft-controls" hidden>
+            <label class="microphone-select-row">演技
+              <select id="stagecraft-version"><option value="stage">新しい演技</option><option value="legacy">前回の演技</option></select>
+            </label>
+            <div class="vision-actions">
+              <select id="stagecraft-preview-choice" aria-label="試す演技"></select>
+              <button id="stagecraft-preview" type="button">試す</button>
+            </div>
+            <p id="stagecraft-preview-status" class="persistent-memory-note" role="status"></p>
+          </section>
+          <p id="motion-preference" class="persistent-memory-note" hidden></p>
+          <section class="settings-section vision-image" aria-labelledby="vision-image-title">
+            <h3 id="vision-image-title">共有画像</h3>
+            <label for="vision-file">画像を選ぶ</label>
+            <input type="file" id="vision-file" accept="image/jpeg,image/png,image/webp" />
+            <button id="vision-display" type="button">画面を1枚選ぶ</button>
+            <img id="vision-preview" alt="共有する画像" hidden />
+            <div class="vision-actions">
+              <button id="vision-observe" type="button" disabled>画像を確認</button>
+              <button id="vision-clear" type="button" disabled>共有を解除</button>
+            </div>
+            <div id="vision-external-row" hidden>
+              <label class="voice-auto-stop-row"><input type="checkbox" id="vision-external-consent" />この画像をOpenAIに送ることを許可する</label>
+              <p class="persistent-memory-note">縮小した画像そのものを1回送ります。従量課金が発生する場合があり、送信後は取り消せません。</p>
+              <button id="vision-external-observe" type="button" disabled>OpenAIで画像を確認</button>
+            </div>
+            <p id="vision-status" class="persistent-memory-note" role="status">確認した画像の説明を「この画像について」で使えます。</p>
+            <label id="vision-focus-row" class="microphone-select-row" hidden>
+              一緒に見るもの
+              <select id="vision-focus"></select>
+            </label>
+            <label id="vision-openai-row" class="voice-auto-stop-row" hidden>
+              <input type="checkbox" id="vision-openai-consent" />この画像の説明だけをOpenAIに送る
+            </label>
+            <div id="vision-decision-review" class="vision-decision-review" hidden>
+              <button id="vision-decision-toggle" class="quiet-button" type="button" aria-controls="vision-decision-form" aria-expanded="false">選んだ理由を残す</button>
+              <form id="vision-decision-form" aria-label="一緒に選んだ記録" hidden autocomplete="off">
+                <blockquote id="vision-decision-quote" aria-label="このときのあなたの発言" hidden></blockquote>
+                <label for="vision-decision-topic">話題</label>
+                <input id="vision-decision-topic" type="text" required />
+                <label for="vision-decision-choice">選んだもの</label>
+                <input id="vision-decision-choice" type="text" required />
+                <label for="vision-decision-reason">理由（自分の言葉で）</label>
+                <textarea id="vision-decision-reason" rows="2" required></textarea>
+                <p class="persistent-memory-note">ここに書いた内容だけを記憶します。画像は残りません。</p>
+                <div class="vision-actions">
+                  <button id="vision-decision-save" type="submit">この内容を記憶する</button>
+                  <button id="vision-decision-cancel" class="quiet-button" type="button">やめる</button>
+                </div>
+              </form>
+              <p id="vision-decision-status" class="persistent-memory-note" role="status" tabindex="-1"></p>
+            </div>
+          </section>
+          <div id="character-camera-panel"></div>
+        </div>
+      </dialog>
 
       <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
         <header class="settings-header">
@@ -209,6 +283,96 @@ export function createAppMarkup(): string {
               </section>
           </section>
           <section id="settings-memory" class="settings-page" role="tabpanel" aria-labelledby="settings-tab-memory" tabindex="0" hidden>
+              <details class="conversation-tool-panel">
+                <summary>接し方の振り返り</summary>
+                <div class="conversation-tool-content">
+                  <label class="voice-auto-stop-row"><input id="reflection-enabled" type="checkbox" />接し方を振り返る・承認済みの好みを使う</label>
+                  <p class="persistent-memory-note">承認した内容だけ保存します。</p>
+                  <p id="reflection-status" class="persistent-memory-note" role="status"></p>
+                  <div id="reflection-candidates"></div>
+                  <div id="reflection-policy"></div>
+                </div>
+              </details>
+              <details class="conversation-tool-panel" id="experience-reflection-panel">
+                <summary>会話をまとめて振り返る</summary>
+                <div class="conversation-tool-content">
+                  <label class="voice-auto-stop-row">
+                    <input id="experience-reflection-enabled" type="checkbox" />この会話で使う
+                  </label>
+                  <p class="persistent-memory-note">設定後に確定した複数の発言を一時的に保持し、共通する好み・目標・出来事の候補をまとめます。承認した内容だけを保存します。</p>
+                  <p id="experience-reflection-cleanup-status" class="persistent-memory-note" role="status" hidden></p>
+                  <section id="experience-reflection-controls" class="reflection-controls" aria-label="会話をまとめた振り返り" hidden>
+                    <label class="voice-auto-stop-row"><input id="experience-reflection-automatic" type="checkbox" />自動で振り返る</label>
+                    <label class="voice-auto-stop-row"><input id="experience-reflection-automatic-external" type="checkbox" />自動の振り返りにOpenAIへの送信を許可する</label>
+                    <label class="voice-auto-stop-row"><input id="experience-reflection-assistant" type="checkbox" />しずくの返答も振り返りに使う</label>
+                    <label class="voice-auto-stop-row">
+                      <input id="experience-reflection-external" type="checkbox" aria-describedby="experience-reflection-privacy" />振り返り用の外部送信を許可する
+                    </label>
+                    <p id="experience-reflection-privacy" class="persistent-memory-note">同意しない限り端末内で処理します。外部送信を許可すると、対象の発言（最大10件・合計4,000字）・短い動作タグ・関連する承認済み記憶を送り、課金が発生する場合があります。返答は別途許可した場合のみ。画像と録音は送りません。</p>
+                    <div class="vision-actions">
+                      <button id="experience-reflection-start" type="button" disabled>今の会話を振り返る</button>
+                      <button id="experience-reflection-cancel" type="button" hidden>処理を中止</button>
+                    </div>
+                    <p id="experience-reflection-status" class="persistent-memory-note" role="status"></p>
+                    <p id="experience-reflection-review-status" class="persistent-memory-note" role="status"></p>
+                    <div id="experience-reflection-proposals"></div>
+                  </section>
+                </div>
+              </details>
+              <details class="conversation-tool-panel" id="behavior-reflection-panel">
+                <summary>行動の振り返り</summary>
+                <div class="conversation-tool-content">
+                  <p class="persistent-memory-note">「会話をまとめて振り返る」の「この会話で使う」も有効にしてから話してください。選んだ根拠だけを保存し、接し方は承認してから変更します。</p>
+                  <p id="behavior-reflection-status" class="persistent-memory-note" role="status"></p>
+                  <div id="behavior-reflection-current"></div>
+                </div>
+              </details>
+              <details class="conversation-tool-panel">
+                <summary>対話の補助</summary>
+                <div class="conversation-tool-content">
+                  <fieldset id="applied-dialogue-options" class="applied-dialogue-options" aria-describedby="applied-dialogue-note">
+                    <legend class="visually-hidden">対話の補助</legend>
+                    <label class="voice-auto-stop-row"><input id="use-persistent-memory" type="checkbox" checked />保存した記憶を使う</label>
+                    <label class="voice-auto-stop-row"><input id="suggest-memory" type="checkbox" />記憶の候補を提案する</label>
+                    <label class="voice-auto-stop-row"><input id="adaptive-context" type="checkbox" />会話に合わせて調整する</label>
+                    <label class="voice-auto-stop-row"><input id="learning-tools" type="checkbox" />学習資料の検索を許可する</label>
+                  </fieldset>
+                  <p id="applied-dialogue-note" class="persistent-memory-note">候補は承認するまで保存しません。各設定は再読み込みで元に戻ります。</p>
+                  <p class="persistent-memory-note">資料検索を許可したら「資料を調べて：SQLiteのトランザクション」のように入力してください。</p>
+                  <p id="applied-openai-note" class="persistent-memory-note" hidden>OpenAIモードでは、応答に使う発言・記憶・資料を外部送信します。話題の確認や資料検索で追加のAPI利用が発生することがあります。</p>
+                  <label class="voice-auto-stop-row"><input id="living-deep" type="checkbox" disabled />複雑な相談に上位モデルを許可する</label>
+                  <label class="voice-auto-stop-row"><input id="living-initiative" type="checkbox" />会話の区切りに前の話題を提案する</label>
+                  <div id="living-model-option" hidden>
+                    <label class="voice-auto-stop-row"><input id="living-model-initiative" type="checkbox" disabled />提案の判断にOpenAIを使う</label>
+                    <p>会話の一部と関連する承認済みの記憶を送信します。課金対象です。</p>
+                  </div>
+                  <label class="voice-auto-stop-row"><input id="living-speak" type="checkbox" disabled />提案を声でも伝える</label>
+                  <label class="microphone-select-row">提案しない時間の開始 <input id="living-quiet-start" type="time" value="22:00" /></label>
+                  <label class="microphone-select-row">終了 <input id="living-quiet-end" type="time" value="08:00" /></label>
+                  <label class="microphone-select-row">集中するときに提案を休む時間
+                    <select id="living-focus-duration"><option value="5">5分</option><option value="15" selected>15分</option><option value="30">30分</option></select>
+                  </label>
+                  <button id="living-resume" class="quiet-button" type="button" hidden>提案を再開</button>
+                </div>
+              </details>
+              <section id="memory-candidate-review" class="settings-section persistent-memory-panel" aria-labelledby="memory-candidate-title" hidden>
+                <h3 id="memory-candidate-title">記憶の候補</h3>
+                <form id="memory-candidate-form" class="persistent-memory-content">
+                  <p id="memory-candidate-note" class="persistent-memory-note">内容を確認してから保存できます。</p>
+                  <label for="memory-candidate-content" class="visually-hidden">記憶の候補を編集</label>
+                  <textarea id="memory-candidate-content" rows="3" maxlength="500" required></textarea>
+                  <label id="memory-candidate-replacement" class="microphone-select-row" hidden>
+                    保存方法
+                    <select id="memory-candidate-target"></select>
+                  </label>
+                  <p id="memory-candidate-previous" class="persistent-memory-note" hidden></p>
+                  <div class="persistent-memory-item-actions">
+                    <button id="memory-candidate-reject" type="button">保存しない</button>
+                    <button id="memory-candidate-approve" type="submit">承認して保存</button>
+                  </div>
+                </form>
+              </section>
+              <p id="memory-operation-error" class="dialogue-error" role="status" hidden></p>
               <details class="conversation-tool-panel persistent-memory-panel" open>
                 <summary><span>保存した記憶</span><small id="persistent-memory-count">0件</small></summary>
                 <div class="persistent-memory-content">
@@ -216,15 +380,31 @@ export function createAppMarkup(): string {
                   <form id="persistent-memory-form" class="persistent-memory-form">
                     <label class="visually-hidden" for="persistent-memory-input">記憶へ追加する内容</label>
                     <textarea id="persistent-memory-input" rows="2" maxlength="500" placeholder="覚えてほしいこと"></textarea>
+                    <label class="microphone-select-row" for="persistent-memory-category">種類
+                      <select id="persistent-memory-category">
+                        <option value="general">事実・知識</option>
+                        <option value="preference">好み</option>
+                        <option value="goal">目標</option>
+                        <option value="project">取り組み</option>
+                        <option value="detail">出来事</option>
+                      </select>
+                    </label>
                     <button type="submit">追加</button>
                   </form>
                   <div id="persistent-memory-list" class="persistent-memory-list" aria-live="polite" aria-busy="false">
                     <p class="persistent-memory-empty">記憶を読み込んでいます。</p>
                   </div>
+                  <div id="longitudinal-memory"></div>
                   <div class="persistent-memory-footer">
                     <button id="persistent-memory-refresh" type="button">再読込</button>
                     <button id="persistent-memory-clear" class="is-danger" type="button" disabled>すべて削除</button>
                   </div>
+                </div>
+              </details>
+              <details class="conversation-tool-panel">
+                <summary>直前の対話で使った情報</summary>
+                <div class="conversation-tool-content" id="applied-context-trace">
+                  <p class="persistent-memory-note">対話が終わると表示します。</p>
                 </div>
               </details>
           </section>

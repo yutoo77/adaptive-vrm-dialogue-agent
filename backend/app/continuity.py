@@ -67,6 +67,9 @@ class EmotionalContinuityStore:
         plan: PerformancePlan,
         profile: CharacterProfile = DEFAULT_CHARACTER_PROFILE,
         user_message: str | None = None,
+        *,
+        allow_carry: bool = True,
+        honor_emotion_markers: bool = True,
     ) -> ContinuityResolution:
         previous = self._sessions.get(session_id)
         if previous is not None:
@@ -77,12 +80,12 @@ class EmotionalContinuityStore:
         carried = False
         carry_count = 0
         turns_held = 1
-        explicit_emotion = _explicit_user_emotion(user_message)
+        explicit_emotion = _explicit_user_emotion(user_message) if honor_emotion_markers else None
 
         if explicit_emotion is not None and explicit_emotion != emotion:
             emotion = explicit_emotion
             intensity = max(intensity, 0.48 if explicit_emotion == "happy" else 0.42)
-        elif previous is not None:
+        elif previous is not None and allow_carry:
             previous_public = previous.public
             if (
                 emotion == "neutral"

@@ -7,8 +7,9 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+from av.error import InvalidDataError
 
-from app.config import Settings
+from app.config import ConfigurationError, Settings
 from app.persistent_memory import PersistentMemoryStore
 from app.transcription import FasterWhisperTranscriptionProvider, TranscriptionProviderError
 
@@ -62,7 +63,7 @@ def test_busy_rejects_instead_of_queuing_at_every_expensive_stage(stage: str) ->
         assert factory.call_count == 1
 
 
-@pytest.mark.parametrize("failure", ["load", "decode", "empty"])
+@pytest.mark.parametrize("failure", ["load", "decode", "invalid", "empty"])
 def test_failed_recognition_releases_capacity_for_retry(failure: str) -> None:
     model = SimpleNamespace(transcribe=Mock(return_value=model_result()))
     provider = FasterWhisperTranscriptionProvider(Settings())
@@ -71,14 +72,112 @@ def test_failed_recognition_releases_capacity_for_retry(failure: str) -> None:
             factory.side_effect = [RuntimeError("internal-path-not-for-user"), model]
         elif failure == "decode":
             model.transcribe.side_effect = [RuntimeError("internal-path-not-for-user"), model_result()]
+        elif failure == "invalid":
+            model.transcribe.side_effect = [InvalidDataError(1, "internal-path-not-for-user"), model_result()]
         else:
             model.transcribe.side_effect = [model_result(""), model_result()]
         with pytest.raises(TranscriptionProviderError) as error:
             provider.transcribe(b"bad", "audio/webm", "bad")
-        expected_code = {"load": "transcription_model_unavailable", "decode": "invalid_audio", "empty": "no_speech"}
+        expected_code = {
+            "load": "transcription_model_unavailable", "decode": "transcription_engine_failed",
+            "invalid": "invalid_audio", "empty": "no_speech",
+        }
         assert error.value.code == expected_code[failure]
         assert "internal-path" not in error.value.public_message
         assert provider.transcribe(b"good", "audio/webm", "good").text == "架空のテスト文"
+
+
+@pytest.mark.parametrize(("message", "code"), [
+    ("Library cublas64_12.dll is not found or cannot be loaded", "transcription_cuda_library_missing"),
+    ("CUDA failed with error out of memory", "transcription_cuda_memory"),
+    ("CUDA driver version is insufficient for CUDA runtime version", "transcription_cuda_unavailable"),
+])
+def test_cuda_failure_before_or_during_lazy_decode_never_falls_back(message: str, code: str) -> None:
+    settings = Settings(
+        transcription_model="turbo", transcription_device="cuda", transcription_compute_type="int8_float16",
+    )
+    provider = FasterWhisperTranscriptionProvider(settings)
+
+    def decode(*_args, **_kwargs):
+        def segments():
+            yield SimpleNamespace(text="途中の文字")
+            raise RuntimeError(message)
+        return segments(), SimpleNamespace(duration=1)
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(device="cuda", compute_type="int8_float16"),
+        transcribe=Mock(side_effect=decode),
+    )
+    with patch("app.transcription.WhisperModel", side_effect=[RuntimeError(message), model]) as factory:
+        with pytest.raises(TranscriptionProviderError) as preparation:
+            provider.prepare()
+        with pytest.raises(TranscriptionProviderError) as generation:
+            provider.transcribe(b"synthetic", "audio/wav", "fake")
+        for failure in (preparation.value, generation.value):
+            assert (failure.code, failure.status_code) == (code, 503)
+            assert message not in failure.public_message
+        assert [call.kwargs["device"] for call in factory.call_args_list] == ["cuda", "cuda"]
+        assert [call.kwargs["local_files_only"] for call in factory.call_args_list] == [True, False]
+
+
+def test_explicit_cuda_does_not_decode_using_cpu_or_unknown_engine() -> None:
+    provider = FasterWhisperTranscriptionProvider(Settings(
+        transcription_device="cuda", transcription_compute_type="int8_float16",
+    ))
+    model = SimpleNamespace(model=SimpleNamespace(device="cpu", compute_type="int8_float32"), transcribe=Mock())
+    with patch("app.transcription.WhisperModel", return_value=model):
+        with pytest.raises(TranscriptionProviderError) as failure:
+            provider.transcribe(b"synthetic", "audio/wav", "fake")
+        assert failure.value.code == "transcription_cuda_unavailable"
+        assert not provider.model_loaded
+        model.transcribe.assert_not_called()
+
+
+def test_beam_preserves_default_and_is_independent_of_other_decode_options(monkeypatch) -> None:
+    monkeypatch.delenv("TRANSCRIPTION_BEAM_SIZE", raising=False)
+    assert Settings.from_env().transcription_beam_size == 5
+    monkeypatch.setenv("TRANSCRIPTION_BEAM_SIZE", "1")
+    provider = FasterWhisperTranscriptionProvider(Settings.from_env())
+    model = SimpleNamespace(transcribe=Mock(return_value=model_result()))
+    with patch("app.transcription.WhisperModel", return_value=model):
+        provider.transcribe(b"test", "audio/wav", "fixture")
+    assert model.transcribe.call_args.kwargs == {
+        "language": "ja", "task": "transcribe", "beam_size": 1,
+        "vad_filter": True, "condition_on_previous_text": False,
+    }
+    monkeypatch.setenv("TRANSCRIPTION_BEAM_SIZE", "2")
+    with pytest.raises(ConfigurationError, match="TRANSCRIPTION_BEAM_SIZE"):
+        Settings.from_env()
+
+
+def test_cuda_defaults_to_explicit_quantization_and_disallows_cpu_half_precision(monkeypatch) -> None:
+    monkeypatch.setenv("TRANSCRIPTION_DEVICE", "cuda")
+    monkeypatch.delenv("TRANSCRIPTION_COMPUTE_TYPE", raising=False)
+    assert Settings.from_env().transcription_compute_type == "int8_float16"
+    monkeypatch.setenv("TRANSCRIPTION_COMPUTE_TYPE", "int8")
+    with pytest.raises(ConfigurationError, match="TRANSCRIPTION_COMPUTE_TYPE"):
+        Settings.from_env()
+    monkeypatch.setenv("TRANSCRIPTION_DEVICE", "cpu")
+    monkeypatch.setenv("TRANSCRIPTION_COMPUTE_TYPE", "float16")
+    with pytest.raises(ConfigurationError, match="TRANSCRIPTION_COMPUTE_TYPE"):
+        Settings.from_env()
+
+
+def test_explicit_model_directory_is_local_complete_and_offline(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("TRANSCRIPTION_MODEL_DIR", "relative-voice-model")
+    with pytest.raises(ConfigurationError, match="TRANSCRIPTION_MODEL_DIR"):
+        Settings.from_env()
+    monkeypatch.setenv("TRANSCRIPTION_MODEL_DIR", str(tmp_path))
+    with pytest.raises(ConfigurationError, match="TRANSCRIPTION_MODEL_DIR"):
+        Settings.from_env()
+    for name in ("config.json", "model.bin", "tokenizer.json"):
+        (tmp_path / name).touch()
+    provider = FasterWhisperTranscriptionProvider(Settings.from_env())
+    model = SimpleNamespace(transcribe=Mock(return_value=model_result()))
+    with patch("app.transcription.WhisperModel", return_value=model) as load:
+        provider.transcribe(b"test", "audio/wav", "synthetic")
+    load.assert_called_once_with(str(tmp_path), device="cpu", compute_type="int8", local_files_only=True)
+    assert provider.model_name == "small"
 
 
 def test_cancelling_http_await_does_not_release_running_worker_capacity() -> None:

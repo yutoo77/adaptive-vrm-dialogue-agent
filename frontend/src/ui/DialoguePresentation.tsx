@@ -51,6 +51,13 @@ export class DialoguePresentation {
     this.render();
   }
 
+  public restoreRejectedUserLine(text: string): void {
+    const last = this.lines.at(-1);
+    if (last?.role !== "user" || last.text !== text) return;
+    this.lines = this.lines.slice(0, -1);
+    this.render();
+  }
+
   public reset(): void {
     this.lines = [];
     this.partial = null;

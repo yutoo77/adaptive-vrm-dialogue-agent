@@ -10,7 +10,8 @@ import {
 import type { SpeechViseme } from "../speech/types";
 import { damp } from "../utils/math";
 import { getCharacterStatePreset } from "./CharacterStatePresets";
-import { resolveBlinkExpressions, resolveLipSyncExpressions, resolveStateExpression } from "./expressionMapping";
+import type { ExpressiveMotionFrame } from "./ExpressiveMotionController";
+import { resolveBlinkExpressions, resolveLipSyncExpressions, resolveStateExpression, type ResolvedExpression } from "./expressionMapping";
 
 interface BoneBinding {
   readonly node: Object3D<Object3DEventMap>;
@@ -23,6 +24,13 @@ export interface CharacterControllerEvents {
   readonly onWarning?: (message: string) => void;
 }
 
+// The richer stage already owns partner-to-reflection transitions. Keep the
+// legacy thinking pose when that layer is disabled, not on top of it.
+const DIRECTED_THINKING_POSTURE = {
+  headPitch: .006, headYaw: 0, headRoll: 0, neckPitch: 0, chestPitch: .002, chestRoll: 0,
+};
+const DIRECTED_THINKING_GAZE = { mode: "center", pointerInfluence: 0, offsetX: 0, offsetY: 0 } as const;
+
 const CONTROLLED_BONES: readonly HumanBoneName[] = [
   VRMHumanBoneName.Hips,
   VRMHumanBoneName.Spine,
@@ -30,8 +38,14 @@ const CONTROLLED_BONES: readonly HumanBoneName[] = [
   VRMHumanBoneName.UpperChest,
   VRMHumanBoneName.Neck,
   VRMHumanBoneName.Head,
+  VRMHumanBoneName.LeftShoulder,
+  VRMHumanBoneName.RightShoulder,
   VRMHumanBoneName.LeftUpperArm,
   VRMHumanBoneName.RightUpperArm,
+  VRMHumanBoneName.LeftLowerArm,
+  VRMHumanBoneName.RightLowerArm,
+  VRMHumanBoneName.LeftHand,
+  VRMHumanBoneName.RightHand,
 ];
 
 export const NEUTRAL_UPPER_ARM_ROLLS = {
@@ -44,10 +58,14 @@ export class CharacterController {
   private vrm: VRM | null = null;
   private readonly bones = new Map<HumanBoneName, BoneBinding>();
   private availableExpressions: readonly string[] = [];
+  private expressionBindings: NonNullable<VRM["expressionManager"]>["expressionMap"] = {};
+  private readonly stateExpressions = new Map<CharacterState, ResolvedExpression | null>();
   private blinkExpressions: readonly string[] = [];
+  private readonly stageFaceNames = new Map<string, string>();
   private lipSyncExpressions: Partial<Record<SpeechViseme, string>> = {};
   private lipSyncViseme: SpeechViseme = "a";
   private lipSyncWeight = 0;
+  private speechFaceHold = 0;
   private lipSyncWarningEmitted = false;
   private lipSyncFallbackWarningEmitted = false;
   private readonly expressionValues = new Map<string, number>();
@@ -58,6 +76,8 @@ export class CharacterController {
   private pointerY = 0;
   private ambientGazeX = 0;
   private ambientGazeY = 0;
+  private presetGazeX = 0;
+  private presetGazeY = 0;
   private rootBaseY = 0;
   private lookAtTarget: Object3D<Object3DEventMap> | null = null;
   private gazeFocus: Object3D<Object3DEventMap> | null = null;
@@ -65,6 +85,7 @@ export class CharacterController {
   private readonly poseQuaternion = new Quaternion();
   private readonly targetQuaternion = new Quaternion();
   private readonly gazeOrigin = new Vector3();
+  private armRecoverySeconds = 0;
 
   public constructor(private readonly events: CharacterControllerEvents = {}) {}
 
@@ -166,11 +187,14 @@ export class CharacterController {
     this.vrm = vrm;
     this.lookAtTarget = lookAtTarget;
     this.rootBaseY = vrm.scene.position.y;
-    this.availableExpressions = Object.keys(vrm.expressionManager?.expressionMap ?? {}).sort();
+    this.expressionBindings = vrm.expressionManager?.expressionMap ?? {};
+    this.availableExpressions = Object.keys(this.expressionBindings).sort();
+    this.availableExpressions.forEach((name) => this.stageFaceNames.set(name.toLowerCase(), name));
     this.blinkExpressions = resolveBlinkExpressions(this.availableExpressions);
     this.lipSyncExpressions = resolveLipSyncExpressions(this.availableExpressions);
     this.lipSyncViseme = "a";
     this.lipSyncWeight = 0;
+    this.speechFaceHold = 0;
     this.lipSyncWarningEmitted = false;
     this.lipSyncFallbackWarningEmitted = false;
     this.expressionValues.clear();
@@ -188,14 +212,21 @@ export class CharacterController {
     if (this.vrm?.expressionManager) this.vrm.expressionManager.resetValues();
     if (this.vrm?.lookAt) this.vrm.lookAt.target = null;
     this.vrm = null;
+    this.armRecoverySeconds = 0;
     this.lookAtTarget = null;
     this.gazeFocus = null;
+    this.presetGazeX = 0;
+    this.presetGazeY = 0;
     this.bones.clear();
     this.availableExpressions = [];
+    this.expressionBindings = {};
+    this.stateExpressions.clear();
     this.blinkExpressions = [];
+    this.stageFaceNames.clear();
     this.lipSyncExpressions = {};
     this.lipSyncViseme = "a";
     this.lipSyncWeight = 0;
+    this.speechFaceHold = 0;
     this.lipSyncWarningEmitted = false;
     this.lipSyncFallbackWarningEmitted = false;
     this.expressionValues.clear();
@@ -203,44 +234,83 @@ export class CharacterController {
     this.activeExpression = "なし";
   }
 
-  public update(delta: number, motion: IdleMotionFrame, performance: PerformanceMotionFrame): void {
+  public update(
+    delta: number,
+    motion: IdleMotionFrame,
+    performance: PerformanceMotionFrame,
+    expressive: Readonly<ExpressiveMotionFrame> | null = null,
+    directedPresence = false,
+  ): void {
     if (!this.vrm) return;
 
     this.vrm.scene.position.y = this.rootBaseY + motion.breathOffset + motion.bounceOffset + performance.rootOffset;
-    this.updateExpressions(delta, motion.blinkWeight);
-    this.updatePose(delta, motion.swayAngle, performance);
-    this.updateLookAt();
+    this.updateExpressions(delta, motion.blinkWeight, expressive);
+    this.updatePose(delta, motion.swayAngle, performance, expressive, directedPresence);
+    this.updateLookAt(delta, directedPresence);
   }
 
-  private updateExpressions(delta: number, blinkWeight: number): void {
+  private updateExpressions(delta: number, blinkWeight: number, expressive: Readonly<ExpressiveMotionFrame> | null): void {
     const manager = this.vrm?.expressionManager;
     if (!manager) {
       this.setActiveExpression("姿勢のみ");
       return;
     }
 
-    const preset = getCharacterStatePreset(this.state);
-    const resolved = resolveStateExpression(this.availableExpressions, preset);
+    if (!this.stateExpressions.has(this.state)) {
+      this.stateExpressions.set(this.state, resolveStateExpression(this.availableExpressions, getCharacterStatePreset(this.state)));
+    }
+    const resolved = this.stateExpressions.get(this.state);
     const targetName = this.manualExpression?.name ?? resolved?.name ?? null;
     const baseTargetWeight = this.manualExpression?.weight ?? resolved?.weight ?? 0;
     const emotionalScale = targetName?.toLowerCase() === "neutral" ? 1 : 0.35 + this.performanceIntensity * 0.65;
-    const targetWeight = this.manualExpression ? baseTargetWeight : baseTargetWeight * emotionalScale;
-    const blinkNames = new Set(this.blinkExpressions);
+    const gain = targetName?.toLowerCase() === "neutral" ? 1 : (expressive?.expressionGain ?? 1);
+    const targetWeight = this.manualExpression ? baseTargetWeight : Math.min(1, baseTargetWeight * emotionalScale * gain);
     const lipSyncExpression = this.activeLipSyncExpression();
+    const cueFace = !this.manualExpression && expressive?.cueFace
+      ? this.stageFaceNames.get(expressive.cueFace) : undefined;
+    const cueWeight = cueFace ? Math.min(.8, (expressive?.cueWeight ?? 0) * (expressive?.expressionGain ?? 1)) : 0;
+    const stageFace = expressive?.expressionGain !== undefined;
+    this.speechFaceHold = lipSyncExpression && this.lipSyncWeight > .035 ? .24 : Math.max(0, this.speechFaceHold - delta);
+    const speechMouth = this.speechFaceHold > 0;
+    const hasCueRelief = cueFace && (cueFace.toLowerCase() === "happy" || cueFace.toLowerCase() === "surprised");
+    const binaryMouth = lipSyncExpression && this.expressionBindings[lipSyncExpression]?.isBinary;
+    const binaryBlink = this.blinkExpressions.some((id) => this.expressionBindings[id]?.isBinary);
 
     for (const name of this.availableExpressions) {
       let target = name === targetName ? targetWeight : 0;
-      if (blinkNames.has(name)) target = Math.max(target, blinkWeight);
-      if (name === lipSyncExpression) target = Math.max(target, this.lipSyncWeight);
+      if (cueFace && name === targetName && name !== cueFace) target *= 1 - cueWeight;
+      if (name === cueFace) target = Math.max(target, cueWeight);
       const current = this.expressionValues.get(name) ?? 0;
-      const next = damp(current, target, 8.5, delta);
+      const isBlink = this.blinkExpressions.includes(name);
+      const isMouth = name === lipSyncExpression;
+      const expression = this.expressionBindings[name];
+      const blockMouth = !isBlink && !isMouth && speechMouth
+        && (expression?.overrideMouth === "block" || binaryMouth && expression?.overrideMouth === "blend");
+      const blockBlink = !isBlink && !isMouth && blinkWeight > .08
+        && (expression?.overrideBlink === "block" || binaryBlink && expression?.overrideBlink === "blend");
+      // VRM applies overrides after these weights are set. A blocker at even
+      // a tiny non-zero weight nulls the corresponding speech/eyelid morph.
+      if (!isBlink && !isMouth && speechMouth && expression?.overrideMouth === "blend") target *= .12;
+      if (!isBlink && !isMouth && blinkWeight > .08 && expression?.overrideBlink === "blend") target *= .18;
+      if (isBlink) target = Math.max(target, blinkWeight);
+      if (isMouth) target = Math.max(target, this.lipSyncWeight);
+      if (stageFace && !this.manualExpression && speechMouth && !isBlink && !isMouth) {
+        // Leave mouth-deforming smiles/surprise visible without making the
+        // open mouth an addition to every vowel and intervening consonant.
+        const profile = name.toLowerCase();
+        if (profile === "happy" || profile === "surprised") target *= profile === "happy" ? .82 : .64;
+      }
+      const ease = isBlink ? 22 : isMouth ? 8.5
+        : stageFace && target < current ? 5.8 : stageFace && hasCueRelief ? 12 : 8.5;
+      const next = blockMouth || blockBlink ? 0 : damp(current, target, ease, delta);
       this.expressionValues.set(name, next);
       manager.setValue(name, next);
     }
 
+    const active = cueFace && cueWeight > .18 ? cueFace : targetName ?? "姿勢のみ";
     const lipSyncActive = lipSyncExpression && this.lipSyncWeight > 0.02;
     this.setActiveExpression(
-      lipSyncActive ? `${targetName ?? "姿勢のみ"} + ${lipSyncExpression}` : (targetName ?? "姿勢のみ"),
+      lipSyncActive ? `${active} + ${lipSyncExpression}` : active,
     );
   }
 
@@ -248,55 +318,122 @@ export class CharacterController {
     return this.lipSyncExpressions[this.lipSyncViseme] ?? this.lipSyncExpressions.a ?? null;
   }
 
-  private updatePose(delta: number, swayAngle: number, performance: PerformanceMotionFrame): void {
+  private updatePose(
+    delta: number,
+    swayAngle: number,
+    performance: PerformanceMotionFrame,
+    expressive: Readonly<ExpressiveMotionFrame> | null,
+    directedPresence: boolean,
+  ): void {
     const preset = getCharacterStatePreset(this.state);
+    const directedThinking = directedPresence && this.state === "thinking";
+    const posture = directedThinking ? DIRECTED_THINKING_POSTURE : preset.posture;
+    const gaze = directedThinking ? DIRECTED_THINKING_GAZE : preset.gaze;
     const emotionalScale = 0.45 + this.performanceIntensity * 0.55;
     const hasLookAt = Boolean(this.vrm?.lookAt);
     const pointerYaw = hasLookAt
       ? 0
-      : (this.pointerX * preset.gaze.pointerInfluence + this.ambientGazeX) * 0.09;
+      : (this.pointerX * gaze.pointerInfluence + this.ambientGazeX) * 0.09;
     const pointerPitch = hasLookAt
       ? 0
-      : -(this.pointerY * preset.gaze.pointerInfluence + this.ambientGazeY) * 0.055;
+      : -(this.pointerY * gaze.pointerInfluence + this.ambientGazeY) * 0.055;
+    // Authored stage keys and layer crossfades are already eased. Tighter arm
+    // tracking avoids stretching a partial elbow fold over the whole beat.
+    const armResponse = expressive?.expressionGain === undefined ? 6.5 : 11;
+    const leftPitch = expressive?.leftUpperPitch ?? 0;
+    const leftYaw = expressive?.leftUpperYaw ?? 0;
+    const leftRoll = expressive?.leftUpperRoll ?? 0;
+    const rightPitch = expressive?.rightUpperPitch ?? 0;
+    const rightYaw = expressive?.rightUpperYaw ?? 0;
+    const rightRoll = expressive?.rightUpperRoll ?? 0;
+    // Recruit the optional collarbone first, conserve the total arm angle.
+    // Small shoulder offsets are local rig handling, never model commands.
+    const leftLead = directedPresence && this.bones.has(VRMHumanBoneName.LeftShoulder) ? .13 : 0;
+    const rightLead = directedPresence && this.bones.has(VRMHumanBoneName.RightShoulder) ? .13 : 0;
+    this.applyBoneRotation(VRMHumanBoneName.LeftShoulder, leftPitch * leftLead, leftYaw * leftLead, leftRoll * leftLead, delta, armResponse + 3);
+    this.applyBoneRotation(VRMHumanBoneName.RightShoulder, rightPitch * rightLead, rightYaw * rightLead, rightRoll * rightLead, delta, armResponse + 3);
 
     this.applyBoneRotation(
       VRMHumanBoneName.LeftUpperArm,
-      0,
-      0,
-      NEUTRAL_UPPER_ARM_ROLLS[VRMHumanBoneName.LeftUpperArm],
-      delta,
+      leftPitch * (1 - leftLead),
+      leftYaw * (1 - leftLead),
+      NEUTRAL_UPPER_ARM_ROLLS[VRMHumanBoneName.LeftUpperArm] + leftRoll * (1 - leftLead),
+      delta, armResponse,
     );
     this.applyBoneRotation(
       VRMHumanBoneName.RightUpperArm,
-      0,
-      0,
-      NEUTRAL_UPPER_ARM_ROLLS[VRMHumanBoneName.RightUpperArm],
-      delta,
+      rightPitch * (1 - rightLead),
+      rightYaw * (1 - rightLead),
+      NEUTRAL_UPPER_ARM_ROLLS[VRMHumanBoneName.RightUpperArm] + rightRoll * (1 - rightLead),
+      delta, armResponse,
     );
+    if (expressive) this.armRecoverySeconds = 1.2;
+    if (this.armRecoverySeconds > 0) {
+      this.applyBoneRotation(
+        VRMHumanBoneName.LeftLowerArm, expressive?.leftLowerPitch ?? 0,
+        expressive?.leftLowerYaw ?? 0, expressive?.leftLowerRoll ?? 0, delta, armResponse,
+      );
+      this.applyBoneRotation(
+        VRMHumanBoneName.RightLowerArm,
+        expressive?.rightLowerPitch ?? 0,
+        expressive?.rightLowerYaw ?? 0,
+        expressive?.rightLowerRoll ?? 0,
+        delta, armResponse,
+      );
+      this.applyBoneRotation(
+        VRMHumanBoneName.LeftHand,
+        expressive?.leftHandPitch ?? 0,
+        0,
+        expressive?.leftHandRoll ?? 0,
+        delta, armResponse,
+      );
+      this.applyBoneRotation(
+        VRMHumanBoneName.RightHand,
+        expressive?.rightHandPitch ?? 0,
+        0,
+        expressive?.rightHandRoll ?? 0,
+        delta, armResponse,
+      );
+      this.armRecoverySeconds = Math.max(0, this.armRecoverySeconds - delta);
+    }
 
+    const neckShare = directedPresence && this.bones.has(VRMHumanBoneName.Neck) ? .17 : 0;
+    const headPitch = expressive?.headPitch ?? 0;
+    const headYaw = expressive?.headYaw ?? 0;
+    const headRoll = expressive?.headRoll ?? 0;
     this.applyBoneRotation(
       VRMHumanBoneName.Head,
-      preset.posture.headPitch * emotionalScale + pointerPitch + performance.headPitchOffset,
-      preset.posture.headYaw * emotionalScale + pointerYaw,
-      preset.posture.headRoll * emotionalScale + performance.headRollOffset,
+      posture.headPitch * emotionalScale + pointerPitch + performance.headPitchOffset + headPitch * (1 - neckShare),
+      posture.headYaw * emotionalScale + pointerYaw + headYaw * (1 - neckShare),
+      posture.headRoll * emotionalScale + performance.headRollOffset + headRoll * (1 - neckShare),
       delta,
     );
-    this.applyBoneRotation(VRMHumanBoneName.Neck, preset.posture.neckPitch * emotionalScale, 0, swayAngle * 0.25, delta);
+    this.applyBoneRotation(VRMHumanBoneName.Neck, posture.neckPitch * emotionalScale + headPitch * neckShare,
+      headYaw * neckShare, swayAngle * 0.25 + headRoll * neckShare, delta, directedPresence ? 5.4 : 6.5);
+    const chestPitch = expressive?.chestPitch ?? 0;
+    const chestYaw = expressive?.chestYaw ?? 0;
+    const chestRoll = expressive?.chestRoll ?? 0;
+    const hasUpper = this.bones.has(VRMHumanBoneName.UpperChest);
+    const hasChest = this.bones.has(VRMHumanBoneName.Chest);
+    const spineShare = directedPresence ? !hasUpper && !hasChest ? 1 : .18 : 0;
+    const chestShare = directedPresence ? hasUpper ? .36 : .82 : .45;
+    const upperShare = directedPresence ? hasChest ? .61 : .97 : 1;
     this.applyBoneRotation(
       VRMHumanBoneName.UpperChest,
-      preset.posture.chestPitch * emotionalScale,
-      0,
-      preset.posture.chestRoll * emotionalScale + swayAngle,
+      posture.chestPitch * emotionalScale + chestPitch * upperShare,
+      chestYaw * upperShare,
+      posture.chestRoll * emotionalScale + swayAngle + chestRoll * upperShare,
       delta,
     );
     this.applyBoneRotation(
       VRMHumanBoneName.Chest,
-      preset.posture.chestPitch * emotionalScale * 0.55,
-      0,
-      preset.posture.chestRoll * emotionalScale * 0.45 + swayAngle * 0.5,
+      posture.chestPitch * emotionalScale * 0.55 + chestPitch * chestShare,
+      chestYaw * chestShare,
+      posture.chestRoll * emotionalScale * 0.45 + swayAngle * 0.5 + chestRoll * chestShare,
       delta,
     );
-    this.applyBoneRotation(VRMHumanBoneName.Spine, 0, 0, swayAngle * 0.2, delta);
+    this.applyBoneRotation(VRMHumanBoneName.Spine, chestPitch * spineShare, chestYaw * spineShare,
+      swayAngle * 0.2 + chestRoll * spineShare, delta, directedPresence ? 5.2 : 6.5);
   }
 
   private applyBoneRotation(
@@ -305,6 +442,7 @@ export class CharacterController {
     yaw: number,
     roll: number,
     delta: number,
+    response = 6.5,
   ): void {
     const binding = this.bones.get(boneName);
     if (!binding) return;
@@ -312,12 +450,13 @@ export class CharacterController {
     this.euler.set(pitch, yaw, roll, "YXZ");
     this.poseQuaternion.setFromEuler(this.euler);
     this.targetQuaternion.copy(binding.restQuaternion).multiply(this.poseQuaternion);
-    binding.node.quaternion.slerp(this.targetQuaternion, 1 - Math.exp(-6.5 * Math.max(0, delta)));
+    binding.node.quaternion.slerp(this.targetQuaternion, 1 - Math.exp(-response * Math.max(0, delta)));
   }
 
-  private updateLookAt(): void {
+  private updateLookAt(delta: number, directedPresence: boolean): void {
     if (!this.vrm?.lookAt || !this.lookAtTarget) return;
-    const preset = getCharacterStatePreset(this.state);
+    const gaze = directedPresence && this.state === "thinking"
+      ? DIRECTED_THINKING_GAZE : getCharacterStatePreset(this.state).gaze;
     if (this.gazeFocus) {
       this.gazeFocus.getWorldPosition(this.gazeOrigin);
     } else {
@@ -326,11 +465,17 @@ export class CharacterController {
       head.getWorldPosition(this.gazeOrigin);
       this.gazeOrigin.z += 1.7;
     }
-    const pointerX = preset.gaze.mode === "center" ? 0 : this.pointerX * preset.gaze.pointerInfluence;
-    const pointerY = preset.gaze.mode === "center" ? 0 : this.pointerY * preset.gaze.pointerInfluence;
+    const pointerX = gaze.mode === "center" ? 0 : this.pointerX * gaze.pointerInfluence;
+    const pointerY = gaze.mode === "center" ? 0 : this.pointerY * gaze.pointerInfluence;
+    const nextX = gaze.offsetX + pointerX * .28;
+    const nextY = gaze.offsetY + pointerY * .16;
+    // Keep the camera and the already-shaped shared gaze live; only smooth
+    // the discrete state/pointer offset, without changing experience framing.
+    this.presetGazeX = this.gazeFocus ? damp(this.presetGazeX, nextX, 12.5, delta) : nextX;
+    this.presetGazeY = this.gazeFocus ? damp(this.presetGazeY, nextY, 12.5, delta) : nextY;
     this.lookAtTarget.position.set(
-      this.gazeOrigin.x + preset.gaze.offsetX + (pointerX + this.ambientGazeX) * 0.28,
-      this.gazeOrigin.y + preset.gaze.offsetY + (pointerY + this.ambientGazeY) * 0.16,
+      this.gazeOrigin.x + this.presetGazeX + this.ambientGazeX * .28,
+      this.gazeOrigin.y + this.presetGazeY + this.ambientGazeY * .16,
       this.gazeOrigin.z,
     );
   }
