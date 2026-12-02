@@ -1,17 +1,20 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Response } from "@playwright/test";
 
 const SILENT_WAV = createSilentWav(320);
 
 test("free Mock dialogue completes one browser round trip", async ({ page }) => {
   const runtimeErrors: string[] = [];
-  const failedResponses: Array<{ readonly url: string; readonly status: number }> = [];
+  const failedResponses: Response[] = [];
   page.on("console", (message) => {
     if (message.type() === "error") runtimeErrors.push(message.text());
   });
   page.on("pageerror", (error) => runtimeErrors.push(error.message));
   page.on("response", (response) => {
-    if (response.status() >= 400) failedResponses.push({ url: response.url(), status: response.status() });
+    if (response.status() >= 400) failedResponses.push(response);
   });
+  const coreStatusResponse = page.waitForResponse((response) =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === "/api/core/status",
+  );
 
   await page.goto("/");
 
@@ -35,9 +38,16 @@ test("free Mock dialogue completes one browser round trip", async ({ page }) => 
   await expect(page.locator("#dialogue-error")).toBeHidden();
   await expect(page.locator("#speech-status-message")).toContainText("Text回答はそのまま確認できます");
 
-  const unexpectedResponses = failedResponses.filter(
-    ({ url, status }) => !(new URL(url).pathname === "/api/speech" && status === 503),
-  );
+  // A standalone proxy + disabled Core is expected in this scenario. Network outages
+  // returning a different 503 must still fail, even on this same endpoint.
+  const coreStatus = await coreStatusResponse;
+  expect(coreStatus.status()).toBe(503);
+  expect(coreStatus.headers()["x-adaptive-proxy-speech-mode"]).toBe("standalone");
+  expect(await coreStatus.json()).toEqual({ detail: "shared_core_disabled" });
+  const unexpectedResponses = failedResponses
+    .filter((response) => response !== coreStatus
+      && !(response.status() === 503 && new URL(response.url()).pathname === "/api/speech"))
+    .map((response) => ({ status: response.status(), url: response.url() }));
   const unexpectedRuntimeErrors = runtimeErrors.filter(
     (message) => !message.includes("Failed to load resource: the server responded with a status of 503"),
   );

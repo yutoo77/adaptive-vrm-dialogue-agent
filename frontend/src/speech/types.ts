@@ -5,6 +5,11 @@ export interface VoiceSettings {
   readonly intonation_scale: number;
 }
 
+export interface SpeechRateAdjustment {
+  readonly percent: 92 | 108;
+  readonly source: "current" | "approved";
+}
+
 export interface VoiceOption {
   readonly id: number;
   readonly name: string;
@@ -46,6 +51,8 @@ export interface SpeechTiming {
 export interface SpeechSynthesisResult {
   readonly audio: Blob;
   readonly timing: SpeechTiming | null;
+  /** Speed passed to VOICEVOX for this WAV, not a measurement of perceived pace. */
+  readonly ratePercent?: number;
 }
 
 export type SpeechUiState =
@@ -62,5 +69,5 @@ export interface SpeechStatus {
   readonly state: SpeechUiState;
   readonly message: string;
   readonly action: "none" | "stop" | "replay";
-  readonly reason?: "autoplay-blocked";
+  readonly reason?: "autoplay-blocked" | "other-client-speaking";
 }

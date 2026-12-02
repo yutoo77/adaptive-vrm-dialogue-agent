@@ -18,9 +18,10 @@ def main() -> int:
         f"device={settings.transcription_device} compute_type={settings.transcription_compute_type}"
     )
     WhisperModel(
-        settings.transcription_model,
+        settings.transcription_model_dir or settings.transcription_model,
         device=settings.transcription_device,
         compute_type=settings.transcription_compute_type,
+        local_files_only=settings.transcription_model_dir is not None,
     )
     elapsed_seconds = perf_counter() - started_at
     print(f"Model is ready. elapsed_seconds={elapsed_seconds:.1f}")

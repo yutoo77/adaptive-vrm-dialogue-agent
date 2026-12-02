@@ -25,6 +25,7 @@ const VOICE_LABELS: Readonly<Record<VoiceInputStatus["state"], string>> = {
 
 export function speechStatusLabel(status: Pick<SpeechStatus, "state" | "reason">): string {
   if (status.reason === "autoplay-blocked") return "自動再生できません。「再生」を押してください。";
+  if (status.reason === "other-client-speaking") return "別の画面で読み上げ中";
   return SPEECH_LABELS[status.state];
 }
 

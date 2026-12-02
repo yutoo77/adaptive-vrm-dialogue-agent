@@ -65,10 +65,19 @@ const MEMORY_ITEM: PersistentMemoryItem = {
   use_count: 0,
 };
 
+const PROPOSED_MEMORY = {
+  content: "私は短い説明が好きです",
+  kind: "semantic",
+  facet: "preference",
+  conflicts: [],
+  duplicate: false,
+} as const;
+
 const MEMORY_GATEWAY = {
   cancelActiveDialogue: async (sessionId: string) => ({ session_id: sessionId, cancelled: true }),
   listMemories: async () => ({ items: [], total: 0 }),
   createMemory: async (content: string) => ({ item: { ...MEMORY_ITEM, content }, created: true }),
+  createSharedDecision: async () => ({ item: MEMORY_ITEM, created: true }),
   updateMemory: async (_memoryId: string, content: string) => ({
     item: { ...MEMORY_ITEM, content },
     created: false,
@@ -80,6 +89,7 @@ const MEMORY_GATEWAY = {
   | "cancelActiveDialogue"
   | "listMemories"
   | "createMemory"
+  | "createSharedDecision"
   | "updateMemory"
   | "deleteMemory"
   | "clearMemories"
@@ -228,6 +238,44 @@ it("validates and sends the latest text message to the backend", async () => {
   await expect(client.sendMessage("テスト", "session-test-alpha", "detailed")).resolves.toEqual(RESPONSE);
 });
 
+it("uses identical opt-ins for JSON and streaming without putting proposals in speech deltas", async () => {
+  const options = {
+    use_persistent_memory: false, suggest_memory: true, adaptive_context: true, learning_tools: false,
+  };
+  const response = { ...RESPONSE, memory_candidate: PROPOSED_MEMORY };
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(JSON.parse(String(init?.body))).toEqual({
+      message: PROPOSED_MEMORY.content, session_id: "session-test-alpha", response_style: "balanced", ...options,
+    });
+    if (String(input).endsWith("/stream")) {
+      return new Response([
+        { type: "start", request_id: "request-1", provider: "mock", model: "mock-v1" },
+        { type: "text_delta", delta: RESPONSE.reply, elapsed_ms: 1 },
+        { type: "complete", response },
+      ].map((event) => JSON.stringify(event)).join("\n"));
+    }
+    return new Response(JSON.stringify(response));
+  });
+  const client = new DialogueClient(fetchMock, "/api", 1000);
+  const delta = vi.fn();
+  await expect(client.sendMessage(PROPOSED_MEMORY.content, "session-test-alpha", "balanced", undefined, options))
+    .resolves.toMatchObject({ memory_candidate: PROPOSED_MEMORY });
+  await expect(client.streamMessage(PROPOSED_MEMORY.content, "session-test-alpha", "balanced", delta, undefined, options))
+    .resolves.toMatchObject({ memory_candidate: PROPOSED_MEMORY });
+  expect(delta).toHaveBeenCalledExactlyOnceWith(RESPONSE.reply);
+});
+
+it("drops malformed optional metadata without discarding an otherwise valid reply", async () => {
+  const payload = {
+    ...RESPONSE,
+    memory_candidate: { ...PROPOSED_MEMORY, conflicts: [{ id: "not-a-memory-id", revision: 0, content: "old" }] },
+    ai_context: { purpose: "fake" },
+  };
+  const client = new DialogueClient(async () => new Response(JSON.stringify(payload)), "/api", 1000);
+  await expect(client.sendMessage("確認", "session-test-alpha", "balanced"))
+    .resolves.toEqual({ ...RESPONSE, memory_candidate: null, ai_context: null });
+});
+
 it("rejects an unbounded emotional continuity response", async () => {
   const invalid = {
     ...RESPONSE,
@@ -271,6 +319,41 @@ it("parses chunked NDJSON and exposes only validated text deltas", async () => {
   ).resolves.toEqual(RESPONSE);
   expect(deltas).toHaveLength(2);
   expect(deltas.join("")).toBe("こんにちは。");
+});
+
+it.each([true, false])("negotiates early stage and speech rate without letting late events change a turn (%s)", async (enabled) => {
+  const policy = {
+    scene: "development", motion: "less", wave: "normal", frequency: "normal", expression: "normal",
+    backchannel: "normal", gaze: "normal", detail: "normal", sources: { motion: "approved" }, memory_ids: ["private"],
+  };
+  const events = [
+    { type: "start", request_id: "stream-rate", provider: "mock", model: "mock-v1" },
+    { type: "turn_pacing", gap_ms: 0, speed_percent: 107, speed_source: "approved" },
+    { type: "turn_stage_policy", policy: { ...policy, motion: ["less"] } },
+    { type: "turn_pacing", gap_ms: 0, speed_percent: 92, speed_source: "approved" },
+    { type: "turn_stage_policy", policy },
+    { type: "text_delta", elapsed_ms: 1, delta: "最初の文。" },
+    { type: "turn_pacing", gap_ms: 180, speed_percent: 108, speed_source: "current" },
+    { type: "turn_stage_policy", policy: { ...policy, motion: "more" } },
+    { type: "complete", response: RESPONSE },
+  ];
+  const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body));
+    expect(request.speech_cadence).toBe(true);
+    expect(request.stage_policy_stream).toBe(enabled ? true : undefined);
+    expect(request.speech_rate_adaptation).toBe(enabled ? true : undefined);
+    return new Response(events.map((event) => JSON.stringify(event)).join("\n"));
+  });
+  const called: string[] = [];
+  const cadence = vi.fn(() => called.push("pacing"));
+  const stage = vi.fn(() => called.push("stage"));
+  await new DialogueClient(fetch).streamMessage("テスト", "session-test-alpha", "balanced", () => called.push("text"),
+    undefined, { adaptive_context: enabled }, undefined, cadence, stage);
+  expect(called).toEqual(enabled ? ["pacing", "stage", "text"] : ["text"]);
+  if (enabled) {
+    expect(cadence).toHaveBeenCalledExactlyOnceWith(0, { percent: 92, source: "approved" });
+    expect(stage).toHaveBeenCalledExactlyOnceWith({ ...policy, memory_ids: undefined });
+  }
 });
 
 it("turns a typed stream error event into a safe actionable error", async () => {
@@ -358,6 +441,19 @@ it("validates persistent memory CRUD responses", async () => {
   await expect(client.clearMemories()).resolves.toEqual({ deleted_count: 1 });
 });
 
+it("submits only the explicitly approved shared decision text", async () => {
+  const draft = { topic: "照明", choice: "青いランプ", reason: "夜の机に合う" };
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(input)).toBe("/api/memories/shared-decision");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({ ...draft, approved: true });
+    return new Response(JSON.stringify({ item: MEMORY_ITEM, created: true }), { status: 200 });
+  });
+  const client = new DialogueClient(fetchMock, "/api", 1000);
+  const draftWithExtra = { ...draft, pixels: "never send this", assistantGuess: "never send this" };
+  await expect(client.createSharedDecision(draftWithExtra)).resolves.toMatchObject({ created: true });
+});
+
 it("uses the backend public error instead of leaking an unknown payload", async () => {
   const fetchMock = vi.fn(async () =>
     new Response(
@@ -387,6 +483,58 @@ it("turns an unstructured backend failure into actionable recovery guidance", as
 });
 
 describe("DialogueController", () => {
+  it("retries transient startup health once without repeating a conversation or a configuration failure", async () => {
+    vi.useFakeTimers();
+    const sendMessage = vi.fn(async () => RESPONSE);
+    const getHealth = vi.fn<DialogueGateway["getHealth"]>()
+      .mockRejectedValueOnce(new DialogueApiError("Backend warming up", 504, "client_timeout"))
+      .mockResolvedValueOnce(READY_HEALTH)
+      .mockRejectedValueOnce(new DialogueApiError("invalid health"));
+    const observed = createCallbacks();
+    const controller = new DialogueController({
+      ...MEMORY_GATEWAY,
+      getHealth, sendMessage,
+      resetSession: async (sessionId) => ({ session_id: sessionId, cleared_turns: 0, cleared_emotional_state: false }),
+    }, observed.callbacks);
+    try {
+      const connection = controller.initialize();
+      await vi.advanceTimersByTimeAsync(350);
+      await connection;
+      expect(observed.connections).toEqual([READY_HEALTH]);
+      await controller.initialize();
+      expect(getHealth).toHaveBeenCalledTimes(3);
+      expect(observed.connections).toEqual([READY_HEALTH, null]);
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not offer a proposal if a late result arrives after cancellation", async () => {
+    let finalize: (response: DialogueResponse) => void = () => {};
+    const createMemory = vi.fn(MEMORY_GATEWAY.createMemory);
+    const gateway: DialogueGateway = {
+      ...MEMORY_GATEWAY,
+      createMemory,
+      getHealth: async () => READY_HEALTH,
+      sendMessage: async () => new Promise((resolve) => { finalize = resolve; }),
+      resetSession: async (sessionId) => ({ session_id: sessionId, cleared_turns: 0, cleared_emotional_state: false }),
+    };
+    const observed = createCallbacks();
+    const candidateObserved = vi.fn();
+    const controller = new DialogueController(gateway, { ...observed.callbacks, onMemoryCandidate: candidateObserved });
+    await controller.initialize();
+    controller.setDialogueOptions({ suggest_memory: true });
+    expect(controller.send(PROPOSED_MEMORY.content)).toBe(true);
+    expect(controller.cancelResponse()).toBe(true);
+    finalize({ ...RESPONSE, memory_candidate: PROPOSED_MEMORY });
+    await vi.waitFor(() => expect(observed.busy).toEqual([true, false]));
+    expect(observed.cancellations).toBe(1);
+    expect(candidateObserved).not.toHaveBeenCalled();
+    expect(createMemory).not.toHaveBeenCalled();
+    controller.dispose();
+  });
   it("renders streamed text incrementally before final validation", async () => {
     const gateway: DialogueGateway = {
       ...MEMORY_GATEWAY,
@@ -732,6 +880,34 @@ describe("DialogueController", () => {
 
     expect(observed.persistentMemories.at(-1)).toEqual([{ ...MEMORY_ITEM, content: "好きな色は青" }]);
     expect(observed.memoryNotices).toEqual(["長期記憶へ追加しました。"]);
+    controller.dispose();
+  });
+
+  it("refreshes shared memories after approval but does not record one when memory is off", async () => {
+    const stored: PersistentMemoryItem[] = [];
+    const save = vi.fn(async () => {
+      const item = { ...MEMORY_ITEM, content: "青いランプを選んだ" };
+      stored.push(item);
+      return { item, created: true };
+    });
+    const observed = createCallbacks();
+    const controller = new DialogueController({
+      ...MEMORY_GATEWAY,
+      getHealth: async () => READY_HEALTH,
+      sendMessage: async () => RESPONSE,
+      resetSession: async (sessionId) => ({ session_id: sessionId, cleared_turns: 0, cleared_emotional_state: false }),
+      createSharedDecision: save,
+      listMemories: async () => ({ items: [...stored], total: stored.length }),
+    }, observed.callbacks);
+    await controller.initialize();
+    const draft = { topic: "照明", choice: "青いランプ", reason: "夜の机に合う" };
+    controller.setDialogueOptions({ use_persistent_memory: false });
+    await expect(controller.saveSharedDecision(draft)).resolves.toBeNull();
+    expect(save).not.toHaveBeenCalled();
+    controller.setDialogueOptions({ use_persistent_memory: true });
+    await expect(controller.saveSharedDecision(draft)).resolves.toBe(true);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(observed.persistentMemories.at(-1)).toEqual(stored);
     controller.dispose();
   });
 });

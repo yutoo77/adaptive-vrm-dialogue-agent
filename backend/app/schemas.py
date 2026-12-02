@@ -2,12 +2,21 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from app.character_profile import CharacterProfile
+from app.config import ProviderName
 from app.continuity import EmotionalContinuity
+from app.conversation import DialoguePurpose
 from app.interaction import ResponseStyle
+from app.living_policy import ProactiveDecision, ProactiveOptions
+from app.longitudinal_memory import MemorySourceRef, MemoryTimeline
+from app.model_usage import ModelRun
 from app.performance import PerformancePlan
+from app.persistent_memory import MemoryFacet, MemoryKind
+from app.scene_direction import StageDirection
+from app.speech import SpeechRateAdjustment
+from app.vision import TurnVisualContext
 from app.voice_settings import VoiceSettings
 
 
@@ -17,6 +26,20 @@ class DialogueRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     session_id: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     response_style: ResponseStyle = "balanced"
+    use_persistent_memory: bool = True
+    suggest_memory: bool = False
+    adaptive_context: bool = False
+    learning_tools: bool = False
+    visual_context: TurnVisualContext | None = None
+    unavailable_visual_reference: bool = False
+    reflect_after_turn: bool = False
+    experience_reflection: bool = False
+    timed_stage_cues: bool = False
+    speech_cadence: bool = False
+    stage_policy_stream: bool = False
+    speech_rate_adaptation: bool = False
+    deep_reasoning: bool = False
+    proactive: ProactiveOptions = Field(default_factory=ProactiveOptions)
 
 
 class SpeechRequest(BaseModel):
@@ -24,6 +47,13 @@ class SpeechRequest(BaseModel):
 
     text: str = Field(min_length=1, max_length=1000)
     voice: VoiceSettings | None = None
+    rate_adjustment: SpeechRateAdjustment | None = None
+
+
+class CommittedSpeechGuidance(BaseModel):
+    gap_ms: Literal[0, 180, 360]
+    speed_percent: Literal[92, 100, 108]
+    speed_source: Literal["approved", "current"] | None = None
 
 
 class DialogueResponse(BaseModel):
@@ -31,7 +61,7 @@ class DialogueResponse(BaseModel):
     response_style: ResponseStyle
     performance: PerformancePlan
     continuity: EmotionalContinuity
-    provider: Literal["mock", "openai"]
+    provider: ProviderName
     model: str
     request_id: str
     latency_ms: int
@@ -43,6 +73,65 @@ class DialogueResponse(BaseModel):
     session_summary_available: bool
     relevant_memory_count: int
     saved_memory: PersistentMemoryItem | None = None
+    memory_candidate: MemoryCandidateItem | None = None
+    ai_context: AIContextDiagnostics | None = None
+    stage_direction: StageDirection | None = None
+    speech_guidance: CommittedSpeechGuidance | None = None
+    reflection_ready: bool = False
+    experience_ready: bool = False
+    proactive: ProactiveDecision | None = None
+
+
+class CandidateConflict(BaseModel):
+    id: str
+    content: str
+    revision: int
+
+
+class MemoryCandidateItem(BaseModel):
+    content: str
+    kind: MemoryKind
+    facet: MemoryFacet
+    conflicts: list[CandidateConflict]
+    duplicate: bool
+
+
+class MemoryReference(BaseModel):
+    id: str
+    score: float
+    method: str
+
+
+class ToolDiagnostics(BaseModel):
+    status: str = "off"
+    calls: int = 0
+    planner_calls: int = 0
+    elapsed_ms: int = 0
+    tool_names: tuple[str, ...] = ()
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+class AIContextDiagnostics(BaseModel):
+    purpose: DialoguePurpose
+    effective_style: ResponseStyle
+    input_chars: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    memory_refs: list[MemoryReference]
+    retrieved_memory_refs: list[MemoryReference] = Field(default_factory=list)
+    retrieval: str
+    retrieval_fallback: str | None = None
+    retrieval_selection: str | None = None
+    retrieval_planner_calls: int = Field(default=0, ge=0, le=1)
+    retrieval_planner_run: ModelRun | None = None
+    retrieval_ms: int
+    preparation_ms: int = Field(default=0, ge=0)
+    tools: ToolDiagnostics
+    model_run: ModelRun | None = None
+    retrieval_mode: str = "literal"
+    depth_route: str = "unavailable"
+    depth_reserved_usd: float | None = None
 
 
 class SessionResetResponse(BaseModel):
@@ -58,7 +147,7 @@ class DialogueCancellationResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ready", "configuration_error"]
-    provider: Literal["mock", "openai"]
+    provider: ProviderName
     model: str
     api_key_configured: bool
     message: str
@@ -70,6 +159,8 @@ class HealthResponse(BaseModel):
     persistent_memory_enabled: bool
     persistent_memory_count: int
     character: CharacterProfile
+    deep_model_configured: bool | None = None
+    proactive_model_configured: bool | None = None
 
 
 class PersistentMemoryItem(BaseModel):
@@ -79,6 +170,12 @@ class PersistentMemoryItem(BaseModel):
     created_at: str
     updated_at: str
     use_count: int
+    kind: MemoryKind = "semantic"
+    facet: MemoryFacet = "general"
+    enabled: bool = True
+    revision: int = 1
+    timeline: MemoryTimeline = Field(default_factory=MemoryTimeline)
+    lineage: tuple[MemorySourceRef, ...] = ()
 
 
 class PersistentMemoryListResponse(BaseModel):
@@ -90,12 +187,36 @@ class PersistentMemoryCreateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     content: str = Field(min_length=1, max_length=500)
+    kind: MemoryKind = "semantic"
+    facet: MemoryFacet = "general"
+    timeline: MemoryTimeline | None = None
+
+
+class SharedDecisionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    topic: str = Field(min_length=2, max_length=64)
+    choice: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=240)
+    approved: StrictBool
+
+    @field_validator("approved")
+    @classmethod
+    def require_approval(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("確認してから長期記憶に残してください。")
+        return value
 
 
 class PersistentMemoryUpdateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     content: str = Field(min_length=1, max_length=500)
+    kind: MemoryKind | None = None
+    facet: MemoryFacet | None = None
+    enabled: bool | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+    timeline: MemoryTimeline | None = None
 
 
 class PersistentMemoryMutationResponse(BaseModel):
@@ -140,3 +261,7 @@ class TranscriptionResponse(BaseModel):
     audio_duration_seconds: float
     request_id: str
     latency_ms: int
+    model_load_ms: int | None = Field(default=None, ge=0)
+    inference_ms: int | None = Field(default=None, ge=0)
+    runtime_device: str | None = None
+    runtime_compute_type: str | None = None

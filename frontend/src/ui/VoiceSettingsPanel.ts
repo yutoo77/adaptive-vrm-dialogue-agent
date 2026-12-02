@@ -79,6 +79,12 @@ export class VoiceSettingsPanel {
     if (!this.speechBusy) this.previewing = false;
     this.syncControls();
   }
+  public setPreviewStatus(status: SpeechStatus): void {
+    this.setSpeechStatus(status);
+    if (status.state === "error" || status.state === "unavailable" || status.reason === "autoplay-blocked") {
+      this.note(status.message);
+    }
+  }
   public dispose(): void { this.events.abort(); }
 
   private availableDefaults(): VoiceSettings {

@@ -87,6 +87,11 @@ test.describe("touch access without hover", () => {
     await expect(page.locator("#dialogue-provider")).toHaveText("定型応答");
     await expect(page.locator("#dialogue-provider")).toHaveAttribute("title", "定型応答・外部送信なし");
 
+    const share = page.getByRole("button", { name: "見せる", exact: true });
+    expect((await share.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await share.tap();
+    await expect(page.getByRole("dialog", { name: "しずくに見せる" })).toBeVisible();
+    await page.locator("#vision-close").tap();
     await page.getByRole("button", { name: "キャラクターを調整", exact: true }).tap();
     await expect(page.getByRole("tab", { name: "キャラクター", exact: true })).toHaveAttribute("aria-selected", "true");
     await page.getByRole("button", { name: "設定を閉じる" }).tap();

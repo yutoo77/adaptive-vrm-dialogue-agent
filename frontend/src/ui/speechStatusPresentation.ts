@@ -13,5 +13,6 @@ const SUMMARIES: Readonly<Record<SpeechStatus["state"], string>> = {
 
 export function speechStatusSummary(status: Pick<SpeechStatus, "state" | "reason">): string {
   if (status.reason === "autoplay-blocked") return "自動再生できません。「もう一度再生」を押してください。";
+  if (status.reason === "other-client-speaking") return "別の画面で読み上げ中";
   return SUMMARIES[status.state];
 }

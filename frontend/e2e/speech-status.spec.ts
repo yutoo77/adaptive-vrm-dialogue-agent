@@ -129,7 +129,14 @@ test("blocked autoplay stays visible, manual replay works, and completion is qui
 test("an explicit replay failure does not become a quiet unavailable state", async ({ page }) => {
   await speechHealth(page, "ready");
   await page.addInitScript(() => {
-    HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Test playback failure", "NotSupportedError"));
+    let first = true;
+    HTMLMediaElement.prototype.play = () => {
+      if (first) {
+        first = false;
+        return Promise.reject(new DOMException("Test autoplay restriction", "NotAllowedError"));
+      }
+      return Promise.reject(new DOMException("Test unsupported audio on explicit replay", "NotSupportedError"));
+    };
   });
   await page.route("**/api/speech", route => route.fulfill({ contentType: "audio/wav", body: silentWav() }));
   await page.goto("/");

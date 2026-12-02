@@ -1,22 +1,62 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from typing import Literal
 from uuid import uuid4
 
+from pydantic import ValidationError
+
+from app.adaptive_contract import ApprovedAdaptation
+from app.behavior_store import BehaviorStore
 from app.conversation import MemorySnippet
+from app.longitudinal_memory import (
+    MAX_CONSOLIDATION_SOURCES,
+    SHARED_DECISION_ATTRIBUTE,
+    MemorySourceRef,
+    MemoryTimeline,
+)
 
 MemorySource = Literal["manual", "explicit"]
+MemoryKind = Literal["semantic", "episodic"]
+MemoryFacet = Literal["general", "preference", "goal", "project", "detail"]
 DEFAULT_MEMORY_DB_PATH = Path(__file__).resolve().parents[1] / ".local" / "memory.sqlite3"
 _EXPLICIT_MEMORY_PATTERN = re.compile(
     r"^(?:これを)?(?:覚えて(?:おいて)?|記憶して)(?:ね)?\s*[：:、,]\s*(.+)$",
     re.IGNORECASE,
 )
+_SELECT_MEMORY = """
+    SELECT m.*, (SELECT json_group_array(json_object(
+        'id', source_id, 'revision', source_revision, 'content_hash', source_hash
+    )) FROM memory_lineage l WHERE l.memory_id = m.id) AS lineage_json
+    FROM memories m
+"""
+_VALID_LINEAGE = """
+    NOT EXISTS (
+        SELECT 1 FROM memory_lineage l LEFT JOIN memories source ON source.id = l.source_id
+        WHERE l.memory_id = m.id AND (
+            source.id IS NULL OR source.enabled <> 1 OR source.revision <> l.source_revision OR
+            memory_hash(source.content) <> l.source_hash OR source.expires_at <= :now
+        )
+    )
+"""
+_ACTIVE_MEMORY = f"m.enabled = 1 AND (m.expires_at IS NULL OR m.expires_at > :now) AND {_VALID_LINEAGE}"
+_ORDINARY_MEMORY = "NOT EXISTS (SELECT 1 FROM behavior_policies bp WHERE bp.memory_id=m.id)"
+_PURGE_DERIVATIVES = """
+    DELETE FROM memory_embeddings WHERE memory_id = OLD.id OR memory_id IN (
+        SELECT memory_id FROM memory_lineage WHERE source_id = OLD.id
+    );
+    DELETE FROM memories WHERE id IN (SELECT memory_id FROM memory_lineage WHERE source_id = OLD.id);
+    DELETE FROM memory_lineage WHERE source_id = OLD.id OR memory_id NOT IN (SELECT id FROM memories);
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,22 +67,45 @@ class PersistentMemory:
     created_at: str
     updated_at: str
     use_count: int
+    kind: MemoryKind = "semantic"
+    facet: MemoryFacet = "general"
+    enabled: bool = True
+    revision: int = 1
+    adaptation: ApprovedAdaptation | None = None
+    timeline: MemoryTimeline = MemoryTimeline()
+    lineage: tuple[MemorySourceRef, ...] = ()
+
+    @property
+    def content_hash(self) -> str:
+        return sha256(self.content.encode("utf-8")).hexdigest()
+
+
+class MemoryRevisionError(ValueError):
+    """The reviewed row is no longer the current version."""
 
 
 class PersistentMemoryStore:
     """Owner-visible long-term memory stored only in a local SQLite file."""
 
-    def __init__(self, database_path: str | Path = DEFAULT_MEMORY_DB_PATH, max_items: int = 200) -> None:
+    def __init__(
+        self,
+        database_path: str | Path = DEFAULT_MEMORY_DB_PATH,
+        max_items: int = 200,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         if max_items < 1:
             raise ValueError("Persistent memory limit must be positive.")
         self.database_path = str(database_path)
         self.max_items = max_items
+        self._clock = clock or (lambda: datetime.now(UTC))
         if self.database_path != ":memory:":
             path = Path(self.database_path)
             path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._connection = sqlite3.connect(self.database_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._connection.create_function("memory_hash", 1, _content_hash, deterministic=True)
         with self._connection:
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute(
@@ -62,86 +125,415 @@ class PersistentMemoryStore:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS memories_updated_at_idx ON memories(updated_at DESC)"
             )
+            self._migrate()
+            self.behavior = BehaviorStore(self._connection, self._lock, self._now)
 
+    def _migrate(self) -> None:
+        # Existing IDs, timestamps, and normalized uniqueness are preserved.
+        self._connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(memories)")}
+        if "kind" not in columns:
+            self._connection.execute(
+                "ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'semantic' "
+                "CHECK(kind IN ('semantic', 'episodic'))"
+            )
+        if "facet" not in columns:
+            self._connection.execute(
+                "ALTER TABLE memories ADD COLUMN facet TEXT NOT NULL DEFAULT 'general' "
+                "CHECK(facet IN ('general', 'preference', 'goal', 'project', 'detail'))"
+            )
+        if "enabled" not in columns:
+            self._connection.execute(
+                "ALTER TABLE memories ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1))"
+            )
+        if "revision" not in columns:
+            self._connection.execute("ALTER TABLE memories ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        if "adaptation_json" not in columns:
+            self._connection.execute("ALTER TABLE memories ADD COLUMN adaptation_json TEXT")
+        if "timeline_json" not in columns:
+            self._connection.execute("ALTER TABLE memories ADD COLUMN timeline_json TEXT")
+        if "expires_at" not in columns:
+            self._connection.execute("ALTER TABLE memories ADD COLUMN expires_at TEXT")
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_lineage (
+                memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                source_revision INTEGER NOT NULL,
+                source_hash TEXT NOT NULL,
+                PRIMARY KEY (memory_id, source_id),
+                CHECK (memory_id <> source_id)
+            )
+            """
+        )
+        self._connection.execute("CREATE INDEX IF NOT EXISTS lineage_source_idx ON memory_lineage(source_id)")
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_embeddings (
+                memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                vector BLOB NOT NULL
+            )
+            """
+        )
+        self._install_lineage_triggers()
+
+    def _install_lineage_triggers(self) -> None:
+        # Also cover earlier app versions that update body text without maintaining revisions or indexes.
+        self._connection.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS memory_lineage_source_update
+            AFTER UPDATE OF content, revision, enabled, kind, facet, timeline_json, expires_at, adaptation_json
+            ON memories
+            WHEN OLD.content IS NOT NEW.content OR OLD.revision IS NOT NEW.revision OR
+                 OLD.enabled IS NOT NEW.enabled OR OLD.kind IS NOT NEW.kind OR OLD.facet IS NOT NEW.facet OR
+                 OLD.timeline_json IS NOT NEW.timeline_json OR OLD.expires_at IS NOT NEW.expires_at OR
+                 OLD.adaptation_json IS NOT NEW.adaptation_json
+            BEGIN
+                UPDATE memories SET revision = revision + 1 WHERE id = OLD.id AND NEW.revision = OLD.revision;
+                {_PURGE_DERIVATIVES}
+            END
+            """
+        )
+        self._connection.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS memory_lineage_source_delete
+            AFTER DELETE ON memories
+            BEGIN
+                {_PURGE_DERIVATIVES}
+            END
+            """
+        )
     @classmethod
     def in_memory(cls) -> PersistentMemoryStore:
         return cls(":memory:")
 
     def count(self) -> int:
         with self._lock:
-            row = self._connection.execute("SELECT COUNT(*) AS count FROM memories").fetchone()
+            row = self._connection.execute(
+                f"SELECT COUNT(*) AS count FROM memories m WHERE {_VALID_LINEAGE} AND {_ORDINARY_MEMORY}",
+                {"now": self._now()},
+            ).fetchone()
         return int(row["count"] if row is not None else 0)
 
     def list(self, limit: int = 200) -> tuple[PersistentMemory, ...]:
         bounded_limit = min(500, max(1, limit))
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?",
-                (bounded_limit,),
+                f"{_SELECT_MEMORY} WHERE {_VALID_LINEAGE} AND {_ORDINARY_MEMORY} ORDER BY updated_at DESC LIMIT :limit",
+                {"now": self._now(), "limit": bounded_limit},
             ).fetchall()
         return tuple(_row_to_memory(row) for row in rows)
 
-    def create(self, content: str, source: MemorySource = "manual") -> tuple[PersistentMemory, bool]:
+    def active(
+        self, limit: int = 500, *, include_historical: bool = False, include_behavior: bool = False,
+    ) -> tuple[PersistentMemory, ...]:
+        with self._lock:
+            at = self.clock_now()
+            rows = self._connection.execute(
+                f"{_SELECT_MEMORY} WHERE {_ACTIVE_MEMORY} AND (:behavior OR {_ORDINARY_MEMORY}) "
+                "ORDER BY updated_at DESC, m.rowid DESC LIMIT 500",
+                {"now": at.isoformat(timespec="seconds"), "behavior": include_behavior},
+            ).fetchall()
+        return tuple(
+            _row_to_memory(row, timeline) for row in rows
+            if (timeline := _decode_timeline(row)) is not None
+            and timeline.usable_at(at, include_historical=include_historical)
+        )[:min(500, max(1, limit))]
+
+    def get(self, memory_id: str) -> PersistentMemory | None:
+        with self._lock:
+            row = self._connection.execute(
+                f"{_SELECT_MEMORY} WHERE m.id = :id AND {_VALID_LINEAGE}",
+                {"id": memory_id, "now": self._now()},
+            ).fetchone()
+        return None if row is None else _row_to_memory(row)
+
+    def create(
+        self,
+        content: str,
+        source: MemorySource = "manual",
+        *,
+        kind: MemoryKind = "semantic",
+        facet: MemoryFacet = "general",
+        adaptation: ApprovedAdaptation | None = None,
+        timeline: MemoryTimeline | None = None,
+    ) -> tuple[PersistentMemory, bool]:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            return self._insert_memory(content, source, kind, facet, adaptation, timeline)
+
+    def create_shared_decision(self, topic: str, choice: str, reason: str) -> tuple[PersistentMemory, bool]:
+        topic, choice, reason = (_clean_content(value) for value in (topic, choice, reason))
+        content = f"一緒に決めたこと：{topic}。 選んだもの：{choice}。 本人が確認した理由：{reason}"
+        return self.create(
+            content, kind="episodic", facet="detail",
+            timeline=MemoryTimeline(
+                horizon="episode", topic=topic, attribute=SHARED_DECISION_ATTRIBUTE, occurred_at=self.clock_now(),
+            ),
+        )
+
+    def insert_behavior_memory(self, content: str, adaptation: ApprovedAdaptation) -> PersistentMemory:
+        """Internal insertion inside the behavior transaction after explicit approval."""
+        if not self._connection.in_transaction or adaptation.origin != "behavior_hypothesis":
+            raise RuntimeError("Behavior policy changes require the approval transaction.")
+        row, created = self._insert_memory(content, "manual", "semantic", "preference", adaptation, None)
+        if not created:
+            raise MemoryRevisionError("The policy already exists.")
+        return row
+
+    def consolidation_sources(self, source_ids: tuple[str, ...]) -> tuple[PersistentMemory, ...]:
+        """Capture at most five currently active facts, never generated derivatives or temporary states."""
+        if not 2 <= len(source_ids) <= MAX_CONSOLIDATION_SOURCES or len(set(source_ids)) != len(source_ids):
+            raise ValueError("統合する異なる記憶を2〜5件選んでください。")
+        with self._lock:
+            active = {item.id: item for item in self.active() if not item.lineage}
+            records = tuple(active.get(memory_id) for memory_id in source_ids)
+        if any(row is None or row.timeline.horizon == "temporary" or row.timeline.is_dated_state for row in records):
+            raise MemoryRevisionError("統合元として利用できない記憶が含まれています。")
+        return tuple(row for row in records if row is not None)
+
+    def create_consolidated(
+        self,
+        content: str,
+        sources: tuple[MemorySourceRef, ...],
+        *,
+        timeline: MemoryTimeline,
+        kind: MemoryKind = "semantic",
+        facet: MemoryFacet = "project",
+    ) -> tuple[PersistentMemory, bool]:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            records = self.consolidation_sources(tuple(ref.id for ref in sources))
+            if any(
+                ref.revision != row.revision or ref.content_hash != row.content_hash
+                for ref, row in zip(sources, records, strict=True)
+            ):
+                raise MemoryRevisionError("統合元の記憶が変更されています。もう一度確認してください。")
+            expiries = [row.timeline.expires_at for row in records if row.timeline.expires_at is not None]
+            if expiries and (timeline.expires_at is None or timeline.expires_at > min(expiries)):
+                raise ValueError("統合した記憶の期限を元の記憶より延長できません。")
+            return self._insert_memory(content, "manual", kind, facet, None, timeline, sources)
+
+    def _insert_memory(
+        self,
+        content: str,
+        source: MemorySource,
+        kind: MemoryKind,
+        facet: MemoryFacet,
+        adaptation: ApprovedAdaptation | None,
+        timeline: MemoryTimeline | None,
+        sources: tuple[MemorySourceRef, ...] = (),
+    ) -> tuple[PersistentMemory, bool]:
         cleaned = _clean_content(content)
         normalized = _normalize(cleaned)
         if not normalized:
             raise ValueError("長期記憶には文字または数字を含めてください。")
-        now = _utc_now()
-        with self._lock, self._connection:
-            existing = self._connection.execute(
-                "SELECT * FROM memories WHERE normalized_content = ?",
-                (normalized,),
+        now = self._now()
+        encoded_adaptation = _encode_adaptation(adaptation, cleaned)
+        encoded_timeline, expires = _encode_timeline(timeline)
+        if expires is not None and expires <= now:
+            raise ValueError("記憶の期限は現在より後に設定してください。")
+        # Prune stale derivatives so they never shadow new owner-approved content.
+        self._connection.execute(f"DELETE FROM memories AS m WHERE NOT ({_VALID_LINEAGE})", {"now": now})
+        existing = self._connection.execute(
+            f"{_SELECT_MEMORY} WHERE normalized_content = ?", (normalized,),
+        ).fetchone()
+        if existing is not None:
+            record = _row_to_memory(existing)
+            if self.behavior.contains_policy(record.id):
+                raise ValueError("その内容はすでに接し方の方針に使われています。")
+            if sources and (set(record.lineage) != set(sources) or not record.enabled):
+                raise ValueError("同じ内容の別の記憶がすでにあります。")
+            return record, False
+        is_behavior = adaptation is not None and adaptation.origin == "behavior_hypothesis"
+        if is_behavior:
+            policy_count = self._connection.execute("SELECT count(*) FROM behavior_policies").fetchone()[0]
+            if policy_count >= 96:
+                raise ValueError("経験から承認できる接し方は、履歴を含めて96件までです。")
+        else:
+            count_row = self._connection.execute(
+                f"SELECT COUNT(*) AS count FROM memories m WHERE {_ORDINARY_MEMORY}",
             ).fetchone()
-            if existing is not None:
-                return _row_to_memory(existing), False
-            count_row = self._connection.execute("SELECT COUNT(*) AS count FROM memories").fetchone()
             if count_row is not None and int(count_row["count"]) >= self.max_items:
                 raise ValueError(f"長期記憶は最大{self.max_items}件です。不要な項目を削除してください。")
-            memory_id = uuid4().hex
-            self._connection.execute(
+        memory_id = uuid4().hex
+        self._connection.execute(
+            """
+            INSERT INTO memories (
+                id, content, normalized_content, source, created_at, updated_at,
+                kind, facet, adaptation_json, timeline_json, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                memory_id, cleaned, normalized, source, now, now, kind, facet,
+                encoded_adaptation, encoded_timeline, expires,
+            ),
+        )
+        if sources:
+            self._connection.executemany(
                 """
-                INSERT INTO memories(id, content, normalized_content, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO memory_lineage (memory_id, source_id, source_revision, source_hash)
+                VALUES (?, ?, ?, ?)
                 """,
-                (memory_id, cleaned, normalized, source, now, now),
+                ((memory_id, ref.id, ref.revision, ref.content_hash) for ref in sources),
             )
-            row = self._connection.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-        if row is None:
-            raise RuntimeError("Created memory could not be read back.")
-        return _row_to_memory(row), True
+        record = self.get(memory_id)
+        if record is None:
+            raise MemoryRevisionError("統合元の記憶が変更されています。もう一度確認してください。")
+        return record, True
 
-    def update(self, memory_id: str, content: str) -> PersistentMemory | None:
+    def update(
+        self,
+        memory_id: str,
+        content: str,
+        *,
+        kind: MemoryKind | None = None,
+        facet: MemoryFacet | None = None,
+        enabled: bool | None = None,
+        expected_revision: int | None = None,
+        adaptation: ApprovedAdaptation | None = None,
+        timeline: MemoryTimeline | None = None,
+    ) -> PersistentMemory | None:
         cleaned = _clean_content(content)
         normalized = _normalize(cleaned)
-        now = _utc_now()
+        if not normalized:
+            raise ValueError("長期記憶には文字または数字を含めてください。")
+        now = self._now()
         with self._lock, self._connection:
+            # BEGIN also protects the CAS from another process using the same SQLite database.
+            self._connection.execute("BEGIN IMMEDIATE")
+            current = self.get(memory_id)
+            if current is None:
+                return None
+            if current.adaptation and current.adaptation.origin == "behavior_hypothesis":
+                raise ValueError("経験から承認した方針は「行動の振り返り」から取り消してください。")
+            if expected_revision is not None and current.revision != expected_revision:
+                raise MemoryRevisionError("記憶が変更されています。最新の内容を確認してください。")
+            if current.lineage and (
+                cleaned != current.content or kind not in {None, current.kind} or facet not in {None, current.facet}
+                or adaptation is not None or (timeline is not None and timeline != current.timeline)
+            ):
+                raise ValueError("統合した記憶の内容を変更するには、元の記憶からもう一度統合してください。")
             existing = self._connection.execute(
                 "SELECT id FROM memories WHERE normalized_content = ? AND id <> ?",
                 (normalized, memory_id),
             ).fetchone()
             if existing is not None:
                 raise ValueError("同じ内容の長期記憶がすでにあります。")
-            cursor = self._connection.execute(
-                "UPDATE memories SET content = ?, normalized_content = ?, updated_at = ? WHERE id = ?",
-                (cleaned, normalized, now, memory_id),
+            next_kind = kind or current.kind
+            next_facet = facet or current.facet
+            if adaptation is None and cleaned == current.content and (next_kind, next_facet) == (
+                current.kind, current.facet,
+            ):
+                adaptation = current.adaptation
+            encoded_adaptation = _encode_adaptation(adaptation, cleaned)
+            encoded_timeline, expires = _encode_timeline(timeline)
+            if timeline is not None and expires is not None and expires <= now:
+                raise ValueError("記憶の期限は現在より後に設定してください。")
+            self._connection.execute(
+                """
+                UPDATE memories SET content = ?, normalized_content = ?, updated_at = ?, revision = revision + 1,
+                    enabled = ?, kind = ?, facet = ?, adaptation_json = ?,
+                    timeline_json = coalesce(?, timeline_json), expires_at = CASE WHEN ? THEN ? ELSE expires_at END
+                    WHERE id = ?
+                """,
+                (
+                    cleaned, normalized, now, current.enabled if enabled is None else enabled,
+                    next_kind, next_facet, encoded_adaptation, encoded_timeline, timeline is not None, expires,
+                    memory_id,
+                ),
             )
-            if cursor.rowcount == 0:
+            return self.get(memory_id)
+
+    def set_enabled(
+        self, memory_id: str, enabled: bool, *, expected_revision: int | None = None,
+    ) -> PersistentMemory | None:
+        with self._lock:
+            current = self.get(memory_id)
+            if current is None:
                 return None
-            row = self._connection.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-        return None if row is None else _row_to_memory(row)
+            return self.update(
+                memory_id, current.content, enabled=enabled,
+                expected_revision=current.revision if expected_revision is None else expected_revision,
+            )
+
+    def current_versions(
+        self, versions: dict[str, tuple[int, str]], *, include_historical: bool = False,
+    ) -> set[str]:
+        if not versions:
+            return set()
+        keys = {f"id_{index}": memory_id for index, memory_id in enumerate(versions)}
+        placeholders = ",".join(f":{key}" for key in keys)
+        with self._lock:
+            at = self.clock_now()
+            rows = self._connection.execute(
+                "SELECT id, revision, content, kind, facet, timeline_json FROM memories m "
+                f"WHERE id IN ({placeholders}) AND {_ACTIVE_MEMORY}",
+                {"now": at.isoformat(timespec="seconds"), **keys},
+            ).fetchall()
+        return {
+            row["id"] for row in rows
+            if versions[row["id"]] == (row["revision"], row["content"])
+            and (timeline := _decode_timeline(row)) is not None
+            and timeline.usable_at(at, include_historical=include_historical)
+        }
+
+    def read_embedding_cache(self, model: str, dimensions: int) -> dict[str, tuple[int, str, bytes]]:
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT e.memory_id, e.revision, e.content_hash, e.vector
+                FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
+                WHERE e.model = :model AND e.dimensions = :dimensions AND e.revision = m.revision AND {_ACTIVE_MEMORY}
+                LIMIT 500
+                """,
+                {"model": model, "dimensions": dimensions, "now": self._now()},
+            ).fetchall()
+        return {row["memory_id"]: (row["revision"], row["content_hash"], row["vector"]) for row in rows}
+
+    def write_embedding_cache(
+        self, model: str, dimensions: int, rows: list[tuple[PersistentMemory, bytes]],
+    ) -> None:
+        if not rows:
+            return
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            current = self.current_versions(
+                {m.id: (m.revision, m.content) for m, _ in rows}, include_historical=True,
+            )
+            self._connection.executemany(
+                """
+                INSERT OR REPLACE INTO memory_embeddings
+                (memory_id, revision, model, dimensions, content_hash, vector)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (memory.id, memory.revision, model, dimensions, memory.content_hash, vector)
+                    for memory, vector in rows if memory.id in current
+                ),
+            )
 
     def delete(self, memory_id: str) -> bool:
         with self._lock, self._connection:
+            if self.behavior.contains_policy(memory_id):
+                return False  # This can only be reversed from the behavior owner's panel.
             cursor = self._connection.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         return cursor.rowcount > 0
 
     def clear(self) -> int:
         with self._lock, self._connection:
-            cursor = self._connection.execute("DELETE FROM memories")
-        return max(0, cursor.rowcount)
+            self._connection.execute("BEGIN IMMEDIATE")
+            visible_count = self.count()
+            self.behavior.clear()
+            self._connection.execute("DELETE FROM memories")
+        return visible_count
 
     def search(self, query: str, limit: int = 3) -> tuple[MemorySnippet, ...]:
-        memories = self.list(limit=500)
+        memories = self.active(limit=500)
         if not memories:
             return ()
         normalized_query = _normalize(query)
@@ -154,12 +546,21 @@ class PersistentMemoryStore:
     def mark_used(self, memory_ids: tuple[str, ...]) -> None:
         if not memory_ids:
             return
-        now = _utc_now()
+        now = self._now()
         with self._lock, self._connection:
             self._connection.executemany(
-                "UPDATE memories SET last_used_at = ?, use_count = use_count + 1 WHERE id = ?",
-                ((now, memory_id) for memory_id in memory_ids),
+                f"""
+                UPDATE memories AS m SET last_used_at = :now, use_count = use_count + 1
+                WHERE id = :id AND {_ACTIVE_MEMORY}
+                """,
+                ({"now": now, "id": memory_id} for memory_id in memory_ids),
             )
+
+    def _now(self) -> str:
+        return self.clock_now().isoformat(timespec="seconds")
+
+    def clock_now(self) -> datetime:
+        return self._clock().astimezone(UTC).replace(microsecond=0)
 
     def close(self) -> None:
         with self._lock:
@@ -188,6 +589,10 @@ def _normalize(content: str) -> str:
     return re.sub(r"[^0-9a-zぁ-んァ-ヶ一-龠]+", "", content.casefold())
 
 
+def normalize_for_retrieval(content: str) -> str:
+    return _normalize(unicodedata.normalize("NFKC", content))
+
+
 def _relevance_score(query: str, content: str) -> float:
     candidate = _normalize(content)
     if not query or not candidate:
@@ -213,16 +618,67 @@ def _character_grams(value: str) -> set[str]:
     return {value[index : index + 2] for index in range(len(value) - 1)}
 
 
-def _row_to_memory(row: sqlite3.Row) -> PersistentMemory:
+def _row_to_memory(row: sqlite3.Row, timeline: MemoryTimeline | None = None) -> PersistentMemory:
+    content = str(row["content"])
+    adaptation = None
+    if raw := row["adaptation_json"]:
+        try:
+            parsed = ApprovedAdaptation.model_validate_json(raw)
+            if parsed.content_hash == _content_hash(content):
+                adaptation = parsed
+        except (ValidationError, TypeError, ValueError):
+            pass
+    timeline = timeline or _decode_timeline(row) or _legacy_timeline(row)
+    lineage = tuple(MemorySourceRef.model_validate(item) for item in json.loads(row["lineage_json"]))
     return PersistentMemory(
         id=str(row["id"]),
-        content=str(row["content"]),
+        content=content,
         source=str(row["source"]),  # type: ignore[arg-type]
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         use_count=int(row["use_count"]),
+        kind=row["kind"],
+        facet=row["facet"],
+        enabled=bool(row["enabled"]),
+        revision=int(row["revision"]),
+        adaptation=adaptation,
+        timeline=timeline,
+        lineage=lineage,
     )
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+def _decode_timeline(row: sqlite3.Row) -> MemoryTimeline | None:
+    if raw := row["timeline_json"]:
+        try:
+            return MemoryTimeline.model_validate_json(raw)
+        except (ValidationError, TypeError, ValueError):
+            # The editor can still show and repair the row; never treat bad bounds as timeless model evidence.
+            return None
+    return _legacy_timeline(row)
+
+
+def _legacy_timeline(row: sqlite3.Row) -> MemoryTimeline:
+    if row["kind"] == "episodic":
+        return MemoryTimeline(horizon="episode")
+    if row["facet"] in {"goal", "project"}:
+        return MemoryTimeline(horizon="ongoing")
+    return MemoryTimeline()
+
+
+def _encode_timeline(timeline: MemoryTimeline | None) -> tuple[str | None, str | None]:
+    if timeline is None:
+        return None, None
+    expires = timeline.expires_at
+    return timeline.model_dump_json(exclude_none=True), expires.isoformat(timespec="seconds") if expires else None
+
+
+def _content_hash(content: str) -> str:
+    return sha256(content.encode("utf-8")).hexdigest()
+
+
+def _encode_adaptation(adaptation: ApprovedAdaptation | None, content: str) -> str | None:
+    if adaptation is None:
+        return None
+    if adaptation.content_hash != _content_hash(content):
+        raise ValueError("適応の内容が承認した記憶と一致しません。")
+    return adaptation.model_dump_json()

@@ -333,6 +333,31 @@ describe("performance timeline", () => {
     }
   });
 
+  it("does not overlay whole-reply timers on playback-bound cues, but retains classic fallback", () => {
+    vi.useFakeTimers();
+    try {
+      const playGesture = vi.fn();
+      const reportPhase = vi.fn();
+      let enabled = true;
+      const timeline = new PerformanceTimelineController({
+        preparePerformance: vi.fn(), playGesture, returnToBaseline: vi.fn(), reportPhase,
+        speechIntervalPerformanceEnabled: () => enabled,
+      });
+      const event = { type: "started", durationMs: 4_000, phraseBoundariesMs: [], intervalCues: true } as const;
+      timeline.prepare(plan);
+      timeline.handlePlayback(event);
+      vi.advanceTimersByTime(4_000);
+      expect(playGesture).not.toHaveBeenCalled();
+      expect(reportPhase).toHaveBeenLastCalledWith("speaking");
+      enabled = false;
+      timeline.handlePlayback(event);
+      vi.advanceTimersByTime(4_000);
+      expect(playGesture).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("snaps a cue to a nearby VOICEVOX phrase boundary but ignores distant boundaries", () => {
     expect(snapPerformanceCueTimeMs(2_400, 4_000, [1_200, 2_550])).toBe(2_550);
     expect(snapPerformanceCueTimeMs(2_400, 4_000, [900])).toBe(2_400);

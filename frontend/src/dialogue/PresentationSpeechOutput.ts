@@ -16,6 +16,12 @@ export class PresentationSpeechOutput implements SpeechOutput {
   public appendStreamingText: NonNullable<SpeechOutput["appendStreamingText"]> = (...args) => {
     if (this.isVisible() && this.turnAllowed) this.output.appendStreamingText?.(...args);
   };
+  public appendStreamingCue: NonNullable<SpeechOutput["appendStreamingCue"]> = (...args) => {
+    if (this.isVisible() && this.turnAllowed) this.output.appendStreamingCue?.(...args);
+  };
+  public setSpeechCadence: NonNullable<SpeechOutput["setSpeechCadence"]> = (...args) => {
+    if (this.isVisible() && this.turnAllowed) this.output.setSpeechCadence?.(...args);
+  };
   public completeStreaming: NonNullable<SpeechOutput["completeStreaming"]> = (...args) => {
     if (this.isVisible() && this.turnAllowed) this.output.completeStreaming?.(...args);
   };

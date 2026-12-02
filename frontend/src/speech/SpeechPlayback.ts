@@ -1,6 +1,11 @@
 import type { PerformancePlan, VoiceStyle } from "../types/character";
+import { MAX_SPEECH_STAGE_INTENSITY, type StagePerformanceDirection } from "../vrm/stagecraftTypes";
 
 const MAX_SPEECH_DURATION_MS = 300_000;
+
+export function isAutoplayBlocked(error: unknown): boolean {
+  return error instanceof Error && error.name === "NotAllowedError";
+}
 
 export function getVoicePlaybackRate(performance: PerformancePlan | null): number {
   if (!performance) return 1;
@@ -12,6 +17,20 @@ export function getVoicePlaybackRate(performance: PerformancePlan | null): numbe
     serious: 0.96,
   };
   return 1 + (targetRates[performance.voice_style] - 1) * performance.intensity;
+}
+
+/** Meaning changes the pace slightly, not the selected voice or its synthesis settings. */
+export function getSegmentPlaybackRate(
+  direction: StagePerformanceDirection | null, fallback: PerformancePlan | null,
+): number {
+  if (!direction) return getVoicePlaybackRate(fallback);
+  const strength = Math.max(0, Math.min(1, direction.intensity / MAX_SPEECH_STAGE_INTENSITY));
+  if (!Number.isFinite(strength) || direction.intent === "neutral") return 1;
+  const difference = direction.intent === "serious" || direction.intent === "empathy" ? -.045
+    : direction.intent === "reflection" || direction.delivery === "subdued" ? -.03
+      : direction.intent === "celebrate" || direction.intent === "surprise" ? .04
+        : direction.delivery === "animated" ? .025 : 0;
+  return 1 + strength * difference;
 }
 
 export function resolveSpeechDurationMs(

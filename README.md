@@ -1,202 +1,82 @@
 # Adaptive Character Lab
 
-**月白しずくと、声や文字で会話するローカル優先のAIアプリ。** 月明かりの部屋で向き合い、返答に合わせて声・表情・視線・口の動きが変わります。
+**月白しずくと話す。同じものを見て、一緒に選んだ理由を、次の会話に持っていく。**
 
-![月明かりの部屋でしずくと対話する実アプリ画面。中央に現在のセリフ、右端に控えめな会話履歴](docs/assets/demo-overview.jpg)
+Adaptiveは、音声・テキストで3Dキャラクターと向き合う、ローカル優先のPersonal AIです。Webでは月明かりの部屋でじっくり話し、[Shizuku Desktop](https://github.com/yutoo77/shizuku-desktop)では作業の傍らで短く話す。二つの画面は同じしずくの人格と**本人が残した記憶**を使い、普段の会話履歴は混ぜません。
 
-しずくとの対話デモ。定型応答のMockで架空の会話を3往復し、VOICEVOX:冥鳴ひまりで読み上げた実画面です。表示モデルは **AvatarSample_A © pixiv Inc. / pixiv VRoid Project**。独自制作モデルではなく、モデル本体は同梱していません。
+![Adaptiveの実画面。緑のランタンを選んだ理由について、しずくが訂正後の記憶で答えている](docs/assets/rc-dialogue-ollama.png)
 
-個人開発・就活ポートフォリオとして、会話の生成だけでなく、**途中で止める、音声が失敗しても続ける、保存する内容を選ぶ**ところまで実装しています。React / TypeScript・Three.js / VRM・FastAPIを使い、非同期処理と状態の境界を設計しました。
+Desktopで訂正した理由を、別のWeb会話で思い出した場面。返答は端末内のQwen3.5 2B、下部は読み上げ停止後の表示です。表示モデル：**AvatarSample_A © pixiv Inc. / pixiv VRoid Project**（VRM本体は同梱していません）。
 
-既定のMockはローカルLLMではなく定型応答です。実LLMとの会話はOpenAIへ明示的に切り替えた場合のみ利用できます。実APIの固定ケース評価と自動テストは実施済みですが、多様な会話の自然さや実マイクの精度は引き続き検証中です。公開Webサービスではなく、単一PC・単一利用者向けです。
+[無料で起動](#まず無料で試す) · [二つの画面をつなぐ](docs/DEMO.md#desktopとつなぐ) · [構成とコード](ARCHITECTURE.md) · [技術評価](docs/TECHNICAL_EVALUATION.md)
 
-## できること
+## しずくと、一つの話題を二つの場所で
 
-- **しずくと話す。** 文字入力、または録音した音声を端末内で文字起こしして送信。「話し方」は「短め・ふつう・詳しく・やさしく」から選べます。現在のセリフを中心に表示し、長文や過去の会話は必要なときだけ開きます。
-- **声と動きで返答を受け取る。** VOICEVOXの声・速さ・高さ・抑揚を調整でき、音声に合わせて5母音の口形と控えめな演技を再生します。音声入力は確認・修正してから送信し、読み上げに失敗しても文字の返答は残ります。
-- **覚えておくことを自分で選ぶ。** 通常の会話はRAMで管理。「覚えておいて：…」または設定から明示登録した記憶だけをSQLiteへ保存し、確認・編集・削除できます。
-- **別タブで一緒に謎を解く。** 体験「月待ちの便り」は、手掛かりを調べて小箱を開ける短い謎解き。配置・正誤判定・段階的ヒントはルールベースで、APIなしでも最後まで遊べます。AIが自律的に操作するAgentではありません。
+Webで自作のランタンの図を見せ、右の緑のランタンを選ぶ。「手元の文字が読みやすいから」と一緒に決めたら、**選択と理由だけ**を確認して残します。あとでDesktopから「緑にしたの、どうしてだっけ？」と聞くと、その経験を参照できます。理由が違えばどちらかの画面で訂正し、もう使わないなら利用を止められます。画像や会話全文を渡してつないでいるわけではありません。
 
-操作と3分デモの流れは[デモガイド](docs/DEMO.md)、体験モードの分担と制約は[体験設計](docs/EXPERIENCE_DESIGN.md)にまとめています。
+[一緒に選んだ理由を承認する実画面](docs/assets/rc-shared-choice.png)（自作の合成図・テスト用の視覚観測／返答は実モデル）
 
-## 技術的に工夫したこと
+- **対話する：** キーボード入力、または押して録音した声を端末内で文字にしてから送信。返答には声、視線、表情、仕草がつき、音声が使えなくても文字で続けられます。
+- **同じものを見る：** Webで明示的に見せた静止画の対象を選んで会話します。右と左に同じ名前の物があっても、今選んだ対象と過去の記憶を区別します。設定に応じて端末内の画像認識か、画像ごとに許可した外部認識を利用できます。
+- **接し方を育てる：** 「技術説明は例から」「静かな相談では身振りを控えめに」といった希望は、本人が承認してから、場面に合う説明・話速・間合い・動きに使います。今の希望が優先です。会話や反応を勝手に長期保存したり、モデルの重みを更新したりしません。
 
-### 1. 途中の返答と、保存済みの会話を分ける
-
-生成を止めた直後に履歴へ保存されると、画面とサーバーの状態が食い違います。そこでFastAPI側で、**停止の受付と保存開始を同じロックで排他制御**しています。停止を受け付けた返答は通常履歴にも明示記憶にも追加せず、保存開始済みなら停止不成立として通知します。
-
-表示はNDJSON（1行ごとのJSON）によるストリーミングです。生成中の構造化JSONから本文だけを取り出し、演技情報は最終検証後に確定します。途中表示は仮の状態として扱い、停止・失敗時に破棄します。競合時の非保存、分断された文字列、停止後の表示復帰をAPI・単体・ブラウザテストで確認しています。
-
-[実装：生成・停止・保存の境界](backend/app/main.py) · [競合のテスト](backend/tests/test_api.py) · [停止の評価記録](docs/evaluations/natural-conversation-cancel-2026-08-25.md)
-
-### 2. 音声を先に作りながら、順番と取消しを守る
-
-全文の完成と音声合成を待つと、話し始めるまでが長くなります。閉じた文からVOICEVOXへ渡し、**合成待ちと再生待ちを別のキュー**で管理することで、前の文を再生中に次の文を合成できます。停止や最終本文の不一致では、未再生の音声・口形・予約したしぐさを破棄します。
-
-口形はVOICEVOXの母音タイミングを実WAV長へ合わせ、音量で開口量を調整する5母音Lip Syncです。子音まで完全に再現するものではありません。順序・停止・古い非同期処理の無効化はテストで確認し、実OpenAI＋VOICEVOXの単発評価も記録しています。**既に聞こえた先行音声は取り消せない**点は、この設計の制約です。
-
-[実装：音声キュー](frontend/src/speech/StreamingSpeechQueue.ts) · [順序と停止のテスト](frontend/src/speech/speech.test.ts) · [実音声の評価と計測条件](docs/evaluations/streaming-speech-2026-08-25.md)
-
-### 3. 会話表示をReactへ移し、3Dと既存処理を再利用する
-
-画面刷新で音声や3Dの状態まで作り直さないよう、Reactが所有する範囲を現在のセリフ・直近履歴・全文履歴に限定しました。入力や設定は既存のDOM制御に残し、同じ表示領域を二重に管理しません。`VRMViewer`はReactの再描画で作り直さず、生成・破棄の責務を分離しています。
-
-ブラウザテストでは、対話と体験の切替で同じCanvasと各モードの下書き・履歴が保たれること、長文・生成待ち・停止・狭い画面で表示が成立することを確認します。カメラは実VRMの目の高さから位置を決め、頭部を固定せず自然に向き合う構図にしています。
-
-[実装：Reactの表示境界](frontend/src/ui/DialoguePresentation.tsx) · [モード切替のテスト](frontend/e2e/experience.spec.ts) · [UI設計](docs/UI_DESIGN.md) · [カメラ・視線の比較記録](docs/evaluations/dialogue-eye-contact-2026-11-13.md)
-
-### 4. 誤認識・保存・外部送信を、利用者が制御できるようにする
-
-音声認識の結果は自動送信せず、編集中の下書きへ追記します。日本語変換中やモード切替後に遅れて届く結果も扱い、書きかけを壊さないようにしています。音声の失敗時には文字入力と返答を残します。
-
-通常履歴はRAM内の直近10往復と決定的な要約、明示記憶だけがSQLiteです。実LLM・音声・定型応答はProvider境界で分け、外部送信は明示設定時だけ。演技も許可した感情・しぐさ・強度・最大2件の途中動作に制限し、任意のスクリプトや骨の操作命令は実行しません。感情の余韻は最大2往復だけRAMに残し、長期的な心理プロフィールにはしません。
-
-[下書き保持の実装](frontend/src/transcription/VoiceDraft.ts) · [回帰テストと未確認点](docs/evaluations/voice-draft-preservation-2026-09-13.md) · [記憶と演技の設計](ARCHITECTURE.md)
-
-## システム構成
+## 一つの頭脳、二つの画面
 
 ```mermaid
-flowchart LR
-    subgraph PC["利用者のPC"]
-        UI["ブラウザ / React・既存DOM"] -->|"送信・停止"| API["FastAPI"]
-        API -->|"NDJSON: 本文・最終演技"| UI
-        UI --> Avatar["Three.js / VRM・音声再生"]
-        API --> Mock["定型応答 / 既定"]
-        API <--> RAM["RAM / 通常履歴・短期感情"]
-        API <--> DB["SQLite / 明示記憶のみ"]
-        UI -->|"録音"| API
-        API --> STT["faster-whisper / 音声認識"]
-        UI -->|"文単位の合成要求"| API
-        API --> TTS["VOICEVOX / 音声合成"]
+flowchart TB
+    subgraph Device["同じPC"]
+        Web["Adaptive Web<br/>対話・共有画像・VRM"]
+        Desktop["Shizuku Desktop<br/>短い対話・Quiet・VRM"]
+        Core["Personal AI Core（FastAPI）<br/>人格・文脈・記憶検索・接し方<br/>返答／演技の提案・発話権"]
+        Web <-->|"Web専用認証／独立したセッション"| Core
+        Desktop <-->|"Desktop専用認証／独立したセッション"| Core
+        Core <--> SQLite[("SQLite：承認した記憶・経験・方針")]
+        Core <--> RAM["RAM：短期会話・未承認の候補・発話権"]
+        Core --> Local["定型応答／任意のOllama（LLM・画像理解）"]
+        Core --> STT["faster-whisper（音声認識）"]
+        Core --> Voice["VOICEVOX（音声合成）"]
+        Desktop -->|"確定した本文だけ"| Voice
     end
-    API -. "明示設定した場合のみ" .-> OpenAI["OpenAI API / 従量課金"]
+    Core -. 設定と同意がある機能だけ .-> Remote["OpenAI API（対話・画像理解など）"]
 ```
 
-APIキーはBackendの環境変数だけで扱います。OpenAI利用時は入力、直近履歴、要約、関連する明示記憶（最大3件）、固定のキャラクター設定などが送信対象です。体験タブの相談は通常対話・記憶とは分離しています。詳しいデータフローと責務は[ARCHITECTURE.md](ARCHITECTURE.md)、運用上の注意は[SECURITY.md](SECURITY.md)を参照してください。
+モデルは文脈に合う返答や演技を提案し、アプリがその種類、同意、対象の版、再生できる状態かを確認します。Webの会話表示はReact／TypeScript、身体はThree.js／VRM。口形は音声に合わせた5母音の近似で、目線や仕草にも再生の進み具合を伝えます。DesktopはElectronのメインプロセスに認証を持たせ、Rendererから任意の画面取得やHTTP操作は行えません。
 
-## 技術スタック
+## どう作ったか
 
-| 領域 | 採用技術・役割 |
+| 課題 | 設計と実装への入口 |
 | --- | --- |
-| 画面 | React 19・TypeScript 6・Vite 8。会話表示をReact化、入力・設定は既存DOM制御 |
-| キャラクター | Three.js・`@pixiv/three-vrm`。VRMの描画、表情・視線・口形 |
-| Backend | Python 3.12・FastAPI・Pydantic・HTTPX。入出力検証、非同期処理、Provider分離 |
-| 対話・音声 | 定型Mock / 任意のOpenAI Responses API、ローカルVOICEVOX、faster-whisper |
-| 保存 | 通常会話はRAM、明示記憶はSQLite、声の設定はブラウザのlocalStorage |
-| 品質確認 | Vitest・Pytest・Playwright、TypeScript・ESLint・Ruff、GitHub Actions・Gitleaks・依存監査 |
+| 前の事実が訂正後も戻ってくる | SQLiteを正本とし、時点・適用範囲・有効状態・版で扱います。文字検索に任意のローカル意味検索を重ね、取得と採用を分離。訂正・失効した版は使いません。[検索](backend/app/memory_retrieval.py)／[文脈](backend/app/context_builder.py) |
+| 同じ画像を見ていても「これ」がずれる | 観測と対象IDを組にして選択を保持します。古い画像や承認済みの経験が現在の観測を上書きしないようにし、曖昧なら確認して、共有解除時は参照を破棄します。[画像参照](backend/app/visual_grounding.py) |
+| 止めても古い発話が続く／二つの画面が同時に話す | WebはNDJSONの暫定本文・音声の準備と確定を分け、Desktopは確定後に先頭から再生。対応クライアントの音声出力には期限付きの権利を要求し、止まった確認なしに権利を移しません。[Webの音声列](frontend/src/speech/StreamingSpeechQueue.ts)／[発話権](backend/app/core_speech_lease.py) |
+| 反応しただけで好みだと決めつける | 確定した対話・実行した表現・本人の明示的な評価を区別。振り返りは応答を待たせず、後から候補と根拠を確認します。承認した方針は声や動きにも反映でき、本人が戻せます。[振り返り](backend/app/experience_reflection.py) |
 
-固定バージョンは[Frontend](frontend/package.json)と[Backend](backend/requirements.txt)を参照してください。実行時に外部CDNからUIを読み込む構成ではありません。
+## まず無料で試す
 
-## Quick Start
-
-まず無料の定型応答で試せます。
-
-Windows 10/11、Node.js 22.12以上の22系、Python 3.12（64-bit）、WebGL対応ブラウザを用意します。Node.js 22系とPython 3.12はCIでも使用する構成です。初回の依存取得にはネット接続が必要です。公開後はGitHubの「Code」からZIPを取得して展開できます。
+Windows、Python 3.12（64-bit）、Node.js 22.12以上、WebGL対応ブラウザを用意し、入手したソースのルートから実行します。初回の依存取得にはネット接続が必要です。
 
 ```powershell
-# 展開したリポジトリのフォルダで実行
 .\setup.ps1
+$env:DIALOGUE_PROVIDER = 'mock'
 .\start_demo.ps1
 ```
 
-表示された <http://127.0.0.1:5173/> を開き、「何ができるの？」と送ってみてください。停止は起動したターミナルで `Ctrl+C`。VRM・VOICEVOX・APIキーがなくても、代替の3D表示と文字対話を試せます。別のアプリがポート8000/5173を使用中なら起動を中止してPIDを案内し、自動終了はしません。
+<http://127.0.0.1:5173/> で「何ができるの？」と送ってみてください。**Mockは定型応答で、ローカルLLMではありません。** VRM・VOICEVOX・APIキーの準備なしでも代替の3D表示と文字対話を試せます。終了は起動したターミナルで `Ctrl+C`。
 
-PowerShellでスクリプトがブロックされた場合は、内容を確認したうえで、その起動だけ `powershell -ExecutionPolicy Bypass -File .\setup.ps1` のように実行できます。端末全体の実行ポリシーを変更する必要はありません。
+[デモ・設定ガイド](docs/DEMO.md)に、VRMとVOICEVOXを用意する方法、WebとDesktopで架空の経験を共有する手順、OllamaとOpenAIの設定をまとめています。OpenAIは明示設定したときだけ使い、送信・課金が発生します。[データと権限の境界](SECURITY.md)
 
-<details>
-<summary>VRM・音声・実LLMを追加する</summary>
+## どこまで確かめたか
 
-### VRM
-
-利用条件を確認した `.vrm` を画面へドロップするか、`frontend/public/models/private/character.vrm` に配置します。この場所とVRMファイルはGit除外され、ビルドにもコピーされません。[モデルの利用条件記録](docs/model-license-record.md)も参照してください。
-
-### 音声出力
-
-[VOICEVOX](https://voicevox.hiroshiba.jp/)を起動し、ローカルの `http://127.0.0.1:50021/docs` が開くことを確認します。「設定 → 音声 → 音声出力」で声・速さ・高さ・抑揚を変更し、「声を試す」で確認できます。既定は冥鳴ひまり（ノーマル / ID 14）。選択はブラウザに保存し、次の発話から適用します。後からEngineを起動した場合は「再接続」を使います。
-
-### 音声入力
-
-`small`認識モデルを事前取得する場合は、リポジトリ直下で実行します（初回は約464MiB）。
-
-```powershell
-.\setup.ps1 -PrepareTranscriptionModel
-.\start_demo.ps1 -PrepareVoiceInput
-```
-
-`-PrepareVoiceInput`は取得済みモデルをBackendへ事前読込するだけで、録音・再ダウンロードはしません。録音はマイク操作後のみ、最大15秒です。認識結果を入力欄で確認してから送信します。初回準備後もCPU認識には数秒の待ちがあり、誤認識の修正が必要です。
-
-### 実LLM（任意・有料）
-
-起動中なら一度終了し、PowerShell 7でリポジトリ直下へ戻ってから次を実行します。起動スクリプトの終了後は作業場所が `frontend` へ移っている場合があります。キーをコマンド履歴へ直接書かず、入力を伏せて受け取ります。
-
-```powershell
-$env:DIALOGUE_PROVIDER = "openai"
-$env:OPENAI_API_KEY = Read-Host "OpenAI API key" -MaskInput
-.\start_demo.ps1
-```
-
-モデルなどの設定名・既定値は[backend/.env.example](backend/.env.example)を参照してください。**このアプリは `.env` を自動読込しません。** 必要な値は同じターミナルの環境変数として指定します。Mockへ戻すときは停止後に `$env:DIALOGUE_PROVIDER = "mock"` として再起動します。
-
-OpenAI APIへの送信と従量課金が発生します。キーを `VITE_` 変数、Git、画面写真へ入れないでください。`store=False`はデータ保持ゼロを保証するものではなく、機微情報は送らないでください。
-
-</details>
-
-## 評価・テスト
-
-**実装の回帰テストと、会話体験の評価を分けています。** [CIワークフロー](.github/workflows/ci.yml)にはFrontend・Backend・ブラウザ・秘密情報の4項目を定義しています。下表の結果は旧開発版での記録です。新しい公開先でのCI成功を示すものではありません。
-
-| 確認 | 結果・範囲 |
+| 検証 | 観測できたこと |
 | --- | --- |
-| Vitest / Pytest | 状態遷移、ストリーミング、停止、音声、記憶など |
-| Playwright | Mockでの対話・体験切替、下書き、設定、失敗復帰、PC / 狭い画面 |
-| 静的検査・ビルド | 型検査、ESLint、Ruff、pip check、Viteビルドが成功 |
-| 秘密情報・依存 | Gitleaks成功。11/14の実行依存監査はnpm `--omit=dev`・Backendとも検出0件。ただし開発依存を含むnpm監査には14件（high 3 / moderate 11）が残る |
+| 記憶と接し方 | 架空データの言い換え検索、訂正・利用停止、承認済みの話速・文間・身体表現の反映を、条件を分けて確認しました。 |
+| Desktopの音声 | 以前の開発測定では、同じ3文・準備済みVOICEVOX、各3回で再生開始の中央値が **CPU 6.54→1.44秒、DirectML 1.25→0.69秒**。全文を合成してから再生する構成と、最初の文から順に流す構成の比較で、LLM時間は含みません。 |
+| 二つの画面と共通Core | 実Web・Electronと端末内のQwen3.5 2Bで、共同選択の承認・想起・訂正・失効を確認。実VOICEVOXの再生・停止と発話権も検査しました。定型応答を使った別の再起動試験、過去のOpenAI試験とは分けて記録しています。 |
 
-CI成功は脆弱性ゼロを意味しません。開発依存には通常のローカル起動で使うViteも含まれるため、警告を無害とは扱っていません。今回は依存更新を行わず、別途修正・回帰確認する課題として残しています。
+[技術評価](docs/TECHNICAL_EVALUATION.md)に、測定条件、うまくいかなかった事例、公開候補と過去の開発結果の違いを記載しています。合成シナリオの成功やソフトウェアの再生開始は、利用者評価や聞こえ方を保証しません。
 
-実API・音声の評価は、当時の条件と失敗例を含めて保存しています。
+対応範囲は同じPCのローカル利用です。旧版や別Coreの音は仲裁できません。カメラ・外部Vision・振り返り・会話後の提案は設定や許可が必要で、提案の有用性は十分には確認できていません。Desktopの画面理解・常時監視・ライブ音声・正式インストーラーは対象外です。
 
-- [実OpenAI対話（2026-08-25）](docs/evaluations/real-openai-dialogue-2026-08-25.md)：架空の固定4往復。未知の会話全般や利用者満足度の評価ではありません。
-- [文単位音声（2026-08-25）](docs/evaluations/streaming-speech-2026-08-25.md)：実OpenAI＋VOICEVOXの単発計測。WAV準備は6,142ms、全文後合成の比較値は9,019ms。可聴開始の実測や一般的な速度保証ではありません。
-- [会話の口調（2026-09-06）](docs/evaluations/conversation-style-2026-09-06.md)：改善前後9件ずつと、最終自己紹介2件。最終設定で全9件の再測定は未実施です。
-- [音声入力の遅延（2026-09-13）](docs/evaluations/transcription-latency-2026-09-13.md)、[カメラ・視線（2026-11-13）](docs/evaluations/dialogue-eye-contact-2026-11-13.md)：測定条件、採用判断、未確認点を記録。その他は[評価記録一覧](docs/evaluations/)へ。
+個人開発として体験の目的、設計、採用・公開判断を行い、実装・調査・試験にCodexを活用しています。
 
-<details>
-<summary>ローカルで自動テストを実行する</summary>
-
-リポジトリ直下から実行します。`-Development`はテスト依存とPlaywright用Chromiumを取得します。
-
-```powershell
-.\setup.ps1 -Development
-.\.venv\Scripts\python -m ruff check backend
-.\.venv\Scripts\python -m pytest backend\tests
-.\.venv\Scripts\python -m pip check
-.\.venv\Scripts\python -m pip_audit -r backend\requirements.txt
-cd frontend
-npm run check
-npm run test:e2e
-npm audit
-```
-
-ブラウザテストは専用ポート15173/18000と一時的な記憶領域を使い、所有者のSQLiteは開きません。録音の一部は模擬イベントを使い、CIにはVRM未配置時の代替表示も含まれます。実マイク、実端末の描画、声や表情の自然さは別途人が確認する必要があります。
-
-</details>
-
-## 制約と次の改善
-
-- **会話・声の自然さ**：実LLMは限定ケースでの確認です。読み間違い、音声認識の遅さや雑音への弱さが残り、5母音の口形も近似です。多様な会話・実マイク・聴取の評価を優先します。
-- **停止の限界**：既に再生した音声は戻せず、外部APIの計算・請求が即座に止まる保証もありません。保存開始後の停止は成功扱いにしません。
-- **記憶と個人化**：SQLiteは暗号化していません。記憶検索は文字重なり方式で、意味検索ではありません。話し方は明示選択、短期感情の補正は限定的な日本語ルールです。
-- **保守性・起動負荷**：React化は会話表示が中心。入力・設定などの`UIController`は整理の余地があります。JSビルドは約1.16MB（11/14）で、分割に関する警告も残っています。
-- **未実装の範囲**：Toolを使うAgent、RAG、Vision、独自制作VRM、公開Webサービスは未実装。認証や利用者ごとの権限制御がないため、サーバーをインターネットへ公開しないでください。
-
-次の優先順位と完了条件は[開発ロードマップ](DEVELOPMENT_ROADMAP.md)に整理しています。機能を増やす前に、既存の会話体験と失敗時の復帰を検証します。
-
-## 詳細資料・ライセンス
-
-- [設計と責務](ARCHITECTURE.md) / [作品の目的・設計判断](PROJECT_DIRECTION.md) / [UI設計](docs/UI_DESIGN.md)
-- [デモの操作・復帰手順](docs/DEMO.md) / [評価記録](docs/evaluations/) / [セキュリティ](SECURITY.md)
-
-ソースコードは[MIT License](LICENSE)。VRM・音声ライブラリ等の条件とは別です。[第三者ライセンスとクレジット](THIRD_PARTY_NOTICES.md)を確認してください。
-
-画面のモデルはAvatarSample_A © pixiv Inc. / pixiv VRoid Project。背景は画像生成ツールで制作した室内画です。既定の音声を公開する場合のクレジットは `VOICEVOX:冥鳴ひまり`。モデル本体・音声ライブラリ・生成音声・個人の会話データは同梱していません。
+[MIT License](LICENSE)（ソースコード） · [素材と依存関係の権利](THIRD_PARTY_NOTICES.md)（既定の声：**VOICEVOX:冥鳴ひまり**）
