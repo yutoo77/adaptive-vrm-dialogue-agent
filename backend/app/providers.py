@@ -129,14 +129,16 @@ EVIDENCE_DISCIPLINE = (
     "scope や時点が違う記録を混ぜず、足りない根拠を補作しません。"
 )
 SHARED_DECISION_INSTRUCTIONS = (
-    "attribute=shared_decision はその時に本人が確認した選択と理由で、以前の画像の観測でも恒常的な好みでもありません。"
+    "attribute=shared_decision は当時の選択の記録で、以前の画像の観測でも恒常的な好みでもありません。"
+    "「本人が確認した理由」がない選択の理由を聞かれたら、理由は記録にないと伝えます。"
+    "条件・見た目・自分の提案や推測を本人の理由にしません。"
     "当時の選択と理由、今回見えているもの、今回の条件に基づく提案を混同しないでください。"
     "今回は別の条件が明示されたらそちらで判断します。今の観測で分からない性質や、過去の観測を補いません。"
     "演技で過去の対象に視線を送らず、focus=shared は今見ている対象に注意を向けるときだけです。"
 )
 DECISION_SPOKEN_DELIVERY = (
     "対面の話し言葉で、いちばん聞かれたことに最初の短い完結文で答えます。"
-    "今の案を聞かれたら先に今の案、前の理由だけならその理由から。見出し、記録の読み上げ、相づちだけの前置きは不要です。"
+    "今の案を聞かれたら先に今の案、前の理由なら確認できる範囲で。見出し、記録の読み上げ、相づちだけの前置きは不要です。"
     "次に、頼まれた選択・理由や判断を左右する根拠だけを添えます。質問された情報は短さのために省きません。"
     "念のための別案や、聞かれていない仮定は作りません。詳しさ・形式の明示指定と選択中の話し方を尊重します。"
 )
@@ -181,7 +183,10 @@ def _typed_memory(item: MemorySnippet) -> str:
     fields: tuple[tuple[str, str | None], ...] = ()
     if source is not None:
         fields = (
-            ("source", "reviewed_summary" if source.reviewed_summary else "approved_record"),
+            ("source", "reviewed_summary" if source.reviewed_summary else (
+                "owner_evidence_auto" if source.learning_origin else "approved_record"
+            )),
+            ("learning_origin", source.learning_origin),
             ("edition", "currently_approved" if source.revision is not None else None),
             ("revision", str(source.revision) if source.revision is not None else None),
             ("kind", source.kind), ("horizon", source.horizon),
@@ -276,6 +281,7 @@ class MockProvider:
             (item.content for item in reversed(context.recent_messages) if item.role == "user"),
             None,
         )
+        immediate_initiative = context.immediate_initiative
         if context.tool_data:
             cards = json.loads(context.tool_data)["cards"]
             card = next((item for item in cards if "text" in item), cards[0])
@@ -299,6 +305,10 @@ class MockProvider:
             reply = _visual_mock_reply(message, context)
         elif explicit_memory:
             reply = f"「{explicit_memory[:80]}」を、この端末の長期記憶へ保存するね。管理画面から確認や削除もできるよ。"
+        elif immediate_initiative and any(normalized.startswith(word) for word in (
+            "うん", "はい", "それ", "そう", "特にない", "もう終わった",
+        )):
+            reply = f"さっきの「{immediate_initiative}」への返事だね。聞かせてくれてありがとう。"
         elif any(word in normalized for word in ("さっき", "前の", "覚えて")):
             if previous_user_message:
                 summary = " ".join(previous_user_message.split())[:60]
@@ -324,10 +334,7 @@ class MockProvider:
             )
         else:
             summary = " ".join(message.split())[:60]
-            reply = (
-                f"「{summary}」と受け取ったよ。今は無料のMock応答だけど、"
-                "同じ画面からOpenAIへ切り替えられる構成だよ。"
-            )
+            reply = f"「{summary}」だね。うん、聞いてるよ。"
         styled_reply = apply_mock_response_style(reply, response_style)
         return ProviderReply(
             text=styled_reply,
@@ -410,8 +417,10 @@ class OpenAIProvider:
         return {"service_tier": "default"} if context.semantic_direction else {}
 
     def _dialogue_client(self, context: DialogueContext) -> AsyncOpenAI:
-        # Semantic mode never silently spends extra calls on retry.
-        return self._client.with_options(max_retries=0) if context.semantic_direction else self._client
+        # A revision-bound context cannot authorize a second send after revocation.
+        return self._client.with_options(max_retries=0) if (
+            context.semantic_direction or context.revision_bound_memory
+        ) else self._client
 
     def _output_limit(self, context: DialogueContext) -> int:
         if context.timed_stage_cues:
@@ -540,6 +549,12 @@ class OpenAIProvider:
             context_sections.append(f"<shared_image>{escape(context.visual_description)}</shared_image>")
         if context.acting_preferences:
             context_sections.append(f"<approved_acting_preferences>{escape(context.acting_preferences)}</approved_acting_preferences>")
+        if context.tentative_hint:
+            context_sections.append(
+                "<tentative_hint>未確認の傾向。本人の明示指示・事実・方針ではありません。"
+                "反対の情報がなく関連する時だけ、提案や説明の小さな選択肢に使い、本人の好みと断定しないでください。"
+                f"{escape(context.tentative_hint)}</tentative_hint>"
+            )
         if context.emotional_continuity:
             continuity = context.emotional_continuity
             context_sections.append(
@@ -583,12 +598,21 @@ class OpenAIProvider:
             parts.append(purpose)
         if context.turn_intent is not None and not (delivery and context.turn_intent == "compare"):
             parts.append(TURN_INTENT_INSTRUCTIONS[context.turn_intent])
+        if not delivery and any(
+            row.provenance and row.provenance.attribute == "shared_decision" for row in context.relevant_memories
+        ):
+            parts.append(
+                "過去の共同選択は時点のある一回の経験です。今回の条件に関連するときだけ参考にし、"
+                "今の好み・事実・画像・決定のように扱わず、根拠がない今回の結論を断定しません。"
+            )
         if context.recall_status is not None:
             parts.append(RECALL_STATUS_INSTRUCTIONS[context.recall_status])
         if context.short_social_exchange:
             parts.append(SHORT_SOCIAL_INSTRUCTION)
         if context.single_sentence:
             parts.append(SINGLE_SENTENCE_INSTRUCTION)
+        if any(row.source == "initiative" for row in context.recent_messages):
+            parts.append("以前のしずくの声かけに返答・言及したら、会話中の該当する内容につなげます。本人の新しい話題を優先し、しずくの言葉は本人についての事実の根拠にはしません。")
         if context.acting_preferences:
             parts.append(ACTING_PREFERENCES_INSTRUCTIONS)
         if context.approved_opening == "example_first":

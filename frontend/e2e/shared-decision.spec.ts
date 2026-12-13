@@ -48,8 +48,11 @@ async function showStill(page: Page, current: boolean) {
   await page.locator("#vision-file").setInputFiles({
     name: "fictional-lamps.jpg", mimeType: "image/jpeg", buffer: Buffer.from(data, "base64"),
   });
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.locator("[data-reader-manage]").click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
   await expect(page.locator("#vision-status")).toContainText("架空のランプ");
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
 }
 
 async function turn(page: Page, message: string): Promise<{
@@ -67,7 +70,7 @@ async function turn(page: Page, message: string): Promise<{
   const raw = wire!.trim().split("\n").map(line => JSON.parse(line));
   const complete = raw.find(event => event.type === "complete")?.response;
   expect(complete).toBeTruthy();
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   return { body: request.postDataJSON(), complete };
 }
 
@@ -107,7 +110,7 @@ test("shared decision: approve, revisit the next day with a different still, and
     expect((await page.request.patch(`/api/memories/${item.id}`, { data: {
       content: item.content, expected_revision: item.revision, timeline: { ...item.timeline, occurred_at: prior },
     } })).ok()).toBe(true);
-    const later = await browser.newContext({ baseURL: "http://127.0.0.1:15173" });
+    const later = await browser.newContext({ baseURL: new URL(page.url()).origin });
     try {
       const next = await later.newPage();
       await next.route("**/models/private/character.vrm", route => route.abort());

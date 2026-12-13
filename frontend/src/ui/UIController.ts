@@ -1,3 +1,4 @@
+import { bindSettingsPaper } from "./settingsPaper";
 import {
   DEFAULT_CAMERA_SETTINGS,
   PERFORMANCE_PREVIEW_INTENSITIES,
@@ -18,8 +19,9 @@ import type {
   DialogueOptions,
   DialogueRole,
   EmotionalContinuity,
+  LearningConsents,
+  LearningConsentUpdate,
   MemoryCandidate,
-  MemoryFacet,
   MemoryWriteOptions,
   PersistentMemoryItem,
   ResponseStyle,
@@ -28,12 +30,17 @@ import type { SpeechStatus } from "../speech/types";
 import type { MicrophoneOption, VoiceInputStatus } from "../transcription/types";
 import { VoiceDraft } from "../transcription/VoiceDraft";
 import { getCharacterStatePreset } from "../vrm/CharacterStatePresets";
-import { createAppMarkup, performanceEmotionLabel } from "./createAppMarkup";
+import { createAppMarkup } from "./createAppMarkup";
+import { showMotionPreview } from "./motionPreview";
 import { AppliedDialoguePanel } from "./AppliedDialoguePanel";
-import { DialoguePresentation } from "./DialoguePresentation";
+import { DIALOGUE_STOPS, DialoguePresentation } from "./DialoguePresentation";
 import { icon } from "./icons";
+import { wireRoomTools } from "./roomTools";
+import { MemoryPaper } from "./memoryEntry";
 import { renderDeveloperPanel } from "./renderDeveloperPanel";
 import { speechStatusSummary } from "./speechStatusPresentation";
+import "./settingsRenewal.css";
+import "./everydayPolicy.css";
 
 export type LatencyStage = "transcription" | "first-text" | "text-complete" | "speech-start";
 
@@ -45,16 +52,21 @@ export interface UIActions {
   readonly cancelResponse: () => boolean;
   readonly setResponseStyle: (style: ResponseStyle) => boolean;
   readonly setDialogueOptions: (options: DialogueOptions) => void;
+  readonly getLearningConsents: () => Promise<LearningConsents>;
+  readonly updateLearningConsent: (change: LearningConsentUpdate) => Promise<LearningConsents>;
+  readonly inspectSemanticMemory: () => void;
+  readonly inspectSemanticAdaptation: () => void;
   readonly resetConversation: () => boolean;
   readonly addPersistentMemory: (content: string, options?: MemoryWriteOptions) => boolean;
   readonly updatePersistentMemory: (memoryId: string, content: string, options?: MemoryWriteOptions) => boolean;
   readonly approveMemoryCandidate: (candidate: MemoryCandidate, content: string, replacementId?: string) => boolean;
-  readonly deletePersistentMemory: (memoryId: string) => boolean;
+  readonly deletePersistentMemory: (memoryId: string, expectedRevision?: number) => boolean;
   readonly clearPersistentMemories: () => boolean;
   readonly refreshPersistentMemories: () => boolean;
   readonly toggleSpeech: () => void;
   readonly loadVoices: () => void;
   readonly toggleVoiceInput: () => void;
+  readonly reconnectVoiceInput: () => void;
   readonly selectMicrophone: (deviceId: string) => void;
   readonly setVoiceAutoStop: (enabled: boolean) => void;
   readonly setState: (state: CharacterState) => void;
@@ -95,6 +107,7 @@ export class UIController {
   private persistentMemories: readonly PersistentMemoryItem[] = [];
   private persistentMemoryBusy = false;
   private clearMemoryArmed = false;
+  private readonly memoryPaper: MemoryPaper;
   private speechState: SpeechStatus["state"] = "checking";
   private speechAction: SpeechStatus["action"] = "none";
   private voiceInputState: VoiceInputStatus["state"] = "checking";
@@ -112,14 +125,30 @@ export class UIController {
   public constructor(private readonly root: HTMLElement) {
     this.root.innerHTML = createAppMarkup();
     this.viewport = this.required("#character-viewport");
-    this.presentation = new DialoguePresentation(this.required("#dialogue-presentation"));
+    this.presentation = new DialoguePresentation(this.required("#dialogue-presentation"),
+      () => this.actions?.resetConversation() === true);
     this.appliedDialoguePanel = new AppliedDialoguePanel(this.root, {
       setOptions: (options) => this.actions?.setDialogueOptions(options),
-      approve: (candidate, content, replacementId) => {
-        this.actions?.approveMemoryCandidate(candidate, content, replacementId);
-      },
+      inspectSemanticMemory: () => this.actions?.inspectSemanticMemory(),
+      inspectSemanticAdaptation: () => this.actions?.inspectSemanticAdaptation(),
+      getLearningConsents: () => this.actions?.getLearningConsents() ?? Promise.reject(new Error("Backend not bound")),
+      updateLearningConsent: (change) =>
+        this.actions?.updateLearningConsent(change) ?? Promise.reject(new Error("Backend not bound")),
+      approve: (candidate, content, replacementId) =>
+        this.actions?.approveMemoryCandidate(candidate, content, replacementId) ?? false,
     }, this.abortController.signal);
-    this.voiceDraft = new VoiceDraft(this.required("#dialogue-input"), () => this.resizeComposer(), this.abortController.signal);
+    this.voiceDraft = new VoiceDraft(this.required("#dialogue-input"), () => this.setWriting(true), this.abortController.signal);
+    this.memoryPaper = new MemoryPaper(this.root, {
+      add: (content, facet) => this.actions?.addPersistentMemory(content,
+        facet === "general" ? undefined : { kind: facet === "detail" ? "episodic" : "semantic", facet }) ?? false,
+      update: (item, content, enabled) => this.actions?.updatePersistentMemory(item.id, content, {
+        ...(item.revision === undefined ? {} : { expected_revision: item.revision }),
+        ...(enabled === undefined ? {} : { enabled }),
+      }) ?? false,
+      remove: item => this.actions?.deletePersistentMemory(item.id, item.revision) ?? false,
+      refresh: () => this.actions?.refreshPersistentMemories() ?? false,
+      references: () => this.appliedDialoguePanel.refreshReferences(),
+    }, this.abortController.signal);
     this.registerEvents();
     this.updateState("idle");
     this.updateDeveloperPanel();
@@ -127,9 +156,15 @@ export class UIController {
 
   public bind(actions: UIActions): void {
     this.actions = actions;
+    this.appliedDialoguePanel.publishOptions();
+  }
+
+  public refreshLearningConsents(): Promise<void> {
+    return this.appliedDialoguePanel.refreshLearningConsents();
   }
 
   public updateState(state: CharacterState): void {
+    this.clearManualExpression();
     this.currentState = state;
     const preset = getCharacterStatePreset(state);
     const stageStatus = this.required("#stage-state");
@@ -155,6 +190,8 @@ export class UIController {
   }
 
   public updatePerformance(performance: PerformancePlan | null, source: "automatic" | "preview" = "automatic"): void {
+    this.required<HTMLButtonElement>("#performance-preview-reset").disabled = source !== "preview";
+    if (performance) this.clearManualExpression();
     const sourceLabel = this.required("#performance-source");
     const emotion = this.required("#performance-emotion");
     const detail = this.required("#performance-detail");
@@ -297,20 +334,24 @@ export class UIController {
   public updateReducedMotion(enabled: boolean, mode: ReducedMotionMode = "system"): void {
     this.reducedMotionEnabled = enabled;
     this.reducedMotionMode = mode;
-    const badge = this.required("#motion-status");
-    badge.hidden = mode === "system" && !enabled;
-    badge.textContent = mode === "normal"
-      ? "通常動作で比較中"
-      : mode === "reduced"
-        ? "動きを抑えています（比較）"
-        : "動きを抑えています（OS設定）";
-    badge.dataset["mode"] = mode;
-    const select = this.root.querySelector<HTMLSelectElement>("#performance-motion-mode");
-    if (select) select.value = mode;
+    const select = this.required<HTMLSelectElement>("#performance-motion-mode");
+    select.value = mode;
+    this.required('#performance-motion-mode [value="system"]').textContent = mode === "system"
+      ? (enabled ? "OS設定（控えめ）" : "OS設定（通常）")
+      : "OSに合わせる";
+    for (const note of this.root.querySelectorAll<HTMLElement>("#settings-character .motion-note")) {
+      note.hidden = !enabled;
+      note.textContent = enabled ? (mode === "system" ? "OSの設定で動きを抑えています。" : "動きを控えめにしています。") : "";
+    }
+    this.required("#stagecraft-preview-status").textContent = "";
     this.updateDeveloperPanel();
   }
 
+  private externalNoticeDismissed = false;
+
   public updateDialogueConnection(health: DialogueHealth | null, errorMessage?: string): void {
+    this.appliedDialoguePanel.setSemanticMemoryAvailable(health?.semantic_memory_configured === true);
+    this.appliedDialoguePanel.setSemanticAdaptationAvailable(health?.semantic_adaptation_configured === true);
     const badge = this.required("#dialogue-provider");
     const providerNote = this.required("#dialogue-provider-note");
     const note = this.required("#dialogue-privacy");
@@ -328,34 +369,51 @@ export class UIController {
     if (!health) {
       badge.textContent = "オフライン";
       badge.dataset["status"] = "error";
-      providerNote.textContent = "対話サーバー未接続";
-      note.textContent = "対話Backendが起動していません。VRM操作はそのまま利用できます。";
+      providerNote.textContent = "未接続";
+      note.textContent = "対話に接続できません。起動を確認してから再接続してください。";
     } else if (health.status === "configuration_error") {
       badge.textContent = "設定エラー";
       badge.dataset["status"] = "error";
-      providerNote.textContent = "接続設定を確認してください";
+      providerNote.textContent = "接続設定を確認";
       note.textContent = health.message;
     } else if (health.provider === "mock") {
       badge.textContent = "定型応答";
       badge.dataset["status"] = "mock";
-      providerNote.textContent = "定型応答 · 外部送信なし";
+      providerNote.textContent = "この対話は端末内";
       note.textContent =
-        "Mockは定型応答で、ローカルLLMではありません。外部送信はしません。直近会話はRAM、明示登録した記憶だけを端末内のSQLiteへ保存します。";
+        "この対話は外部に送りません。履歴はこのセッション限りです。手動で残した記憶と、許可した自動記憶は端末に残ります。";
     } else if (health.provider === "ollama") {
       badge.textContent = "ローカルAI";
       badge.dataset["status"] = "mock";
       providerNote.textContent = "この対話は端末内";
-      note.textContent = "この対話は端末内のOllamaで処理します。外部の振り返りや画像送信を使う場合は別途確認します。";
+      note.textContent = "この対話は端末内で処理します。記憶の外部整理や画像送信は別の許可が必要です。";
     } else {
       badge.textContent = "OpenAI";
       badge.dataset["status"] = "online";
-      providerNote.textContent = "会話をAPIへ送信";
+      providerNote.textContent = "会話を外部に送信";
       note.textContent =
-        "OpenAIモードでは入力・直近の会話・要約・関連する長期記憶をAPIへ送信し、従量課金が発生します。VRMと録音音声は送信しません。";
+        "この対話に必要な発言・会話の抜粋と、利用を許可した関連記憶をOpenAIに送ります。従量課金があります。モデル本体と録音音声は対話APIには送りません。";
     }
     badge.title = health?.provider === "mock" && health.status === "ready"
-      ? "定型応答・外部送信なし"
+      ? "定型応答・この対話は端末内"
       : note.textContent;
+    const notice = this.required("#room-connection-notice");
+    const noticeMessage = this.required("#room-connection-message");
+    const acknowledge = this.required<HTMLButtonElement>("#room-connection-ack");
+    const external = health?.status === "ready" && health.provider === "openai";
+    this.required("#settings-summary-connection").textContent = external ? "OpenAIに送信"
+      : this.dialogueReady ? badge.textContent : "接続を確認";
+    this.required("[data-purpose=dialogue-provider] small").textContent =
+      this.dialogueReady ? external ? "OpenAI" : "端末内" : "接続を確認";
+    // Transport errors are already actionable in the composer. Don't announce
+    // the same failure again in the corner of the room.
+    notice.hidden = !external || this.externalNoticeDismissed;
+    noticeMessage.textContent = external ? "会話の応答にOpenAIを使います" : "";
+    acknowledge.onclick = () => {
+      this.externalNoticeDismissed = true;
+      notice.hidden = true;
+      this.required<HTMLButtonElement>("#settings-open").focus({ preventScroll: true });
+    };
 
     if (health?.session_memory_enabled) {
       this.updateDialogueMemory(this.dialogueMemoryTurns, health.session_memory_max_turns);
@@ -385,6 +443,10 @@ export class UIController {
     this.presentation.append(role, text);
   }
 
+  public appendInitiative(text: string): void {
+    this.presentation.appendInitiative(text);
+  }
+
   public updateStreamingAssistantMessage(text: string): void {
     this.presentation.stream(text);
   }
@@ -412,7 +474,6 @@ export class UIController {
 
   public offerMemoryCandidate(candidate: MemoryCandidate): void {
     this.appliedDialoguePanel.setCandidate(candidate);
-    this.showNotice("記憶の候補があります。設定の「記憶」から確認できます。");
   }
 
   public completeMemoryCandidateReview(candidate: MemoryCandidate): void {
@@ -425,28 +486,24 @@ export class UIController {
 
   public updateMemoryOperationError(message: string | null): void {
     this.appliedDialoguePanel.setError(message);
+    this.memoryPaper.error(message);
+    const error = this.required("#policy-operation-error");
+    error.textContent = message ?? "";
+    error.hidden = !message || this.required("#settings-personalization").hidden;
   }
 
   public updatePersistentMemories(items: readonly PersistentMemoryItem[]): void {
+    if (this.clearMemoryArmed) this.resetMemoryClearButton();
     this.persistentMemories = items;
     this.updatePersistentMemoryCount(items.length);
-    const list = this.required("#persistent-memory-list");
-    list.replaceChildren();
-    if (!items.length) {
-      const empty = document.createElement("p");
-      empty.className = "persistent-memory-empty";
-      empty.textContent = "記憶はまだありません。";
-      list.append(empty);
-    } else {
-      items.forEach((memory) => list.append(this.createPersistentMemoryItem(memory)));
-    }
-    this.appliedDialoguePanel.refreshReferences();
+    this.memoryPaper.update(items);
     this.syncPersistentMemoryControls();
     this.updateDeveloperPanel();
   }
 
   public updatePersistentMemoryBusy(busy: boolean): void {
     this.persistentMemoryBusy = busy;
+    if (!busy) this.memoryPaper.done();
     this.required("#persistent-memory-list").setAttribute("aria-busy", String(busy));
     this.syncPersistentMemoryControls();
   }
@@ -486,13 +543,14 @@ export class UIController {
     submit.innerHTML = icon(busy ? "stop" : "send");
     submit.dataset["mode"] = busy ? "cancel" : "send";
     submit.setAttribute("aria-label", busy ? "応答を停止" : "送信");
-    submit.title = busy ? "応答を停止" : "送信";
     this.syncDialogueControls();
     this.syncSpeechControl();
   }
 
   public updateSpeechStatus(status: SpeechStatus): void {
     this.speechState = status.state;
+    this.required("#settings-summary-voice").textContent = status.state === "error" ? "読み上げに失敗"
+      : status.state === "unavailable" ? "読み上げ未接続" : "";
     this.speechAction = status.action;
     const container = this.required("#speech-status");
     const message = this.required("#speech-status-message");
@@ -500,12 +558,21 @@ export class UIController {
     container.dataset["speechState"] = status.state;
     if (status.reason) container.dataset["speechReason"] = status.reason;
     else delete container.dataset["speechReason"];
-    message.textContent = status.state === "available" ? "音声出力は接続済みです。" : status.message;
-    message.title = status.message;
+    const ticket = status.message.match(/（Request ID: ([\w-]{1,128})）/u);
+    message.textContent = status.state === "available" ? "音声出力は接続済みです。"
+      : ticket ? status.message.replace(ticket[0], "").trim() : status.message;
+    if (status.state === "error" || status.state === "unavailable" || status.reason) {
+      this.required<HTMLDetailsElement>("#voice-connection").open = true;
+    }
+    this.required("#voice-error-diagnostics").hidden = !ticket;
+    this.required("#voice-error-id").textContent = ticket?.[1] ?? "";
     this.required("#speech-status-summary").textContent = speechStatusSummary(status);
+    // The action beside the spoken line already describes ordinary playback.
+    // Only an intervention belongs in the room; connection diagnostics remain in Settings.
+    container.hidden = status.state !== "error" && !status.reason;
     button.hidden = status.action === "none";
-    button.textContent =
-      status.action === "stop" ? "音声を停止" : status.action === "replay" ? "もう一度再生" : "音声待機";
+    button.dataset["action"] = status.action;
+    button.innerHTML = icon(status.action === "stop" ? "stop" : "audio");
     button.setAttribute(
       "aria-label",
       status.action === "stop"
@@ -514,6 +581,7 @@ export class UIController {
           ? "直前の音声をもう一度再生"
           : "音声操作は現在利用できません",
     );
+    button.removeAttribute("title");
     this.syncSpeechControl();
     this.updateDeveloperPanel();
   }
@@ -525,6 +593,7 @@ export class UIController {
     const message = this.required("#voice-input-status-message");
     const button = this.required<HTMLButtonElement>("#voice-input-control");
     container.dataset["voiceInputState"] = status.state;
+    container.hidden = status.state !== "error" && status.action !== "retry";
     message.textContent = status.message;
     message.title = status.message;
     const summaries: Readonly<Record<VoiceInputStatus["state"], string>> = {
@@ -532,15 +601,22 @@ export class UIController {
       idle: "マイクで話しかけられます",
       unavailable: "音声入力は使えません。文字で入力できます。",
       requesting: "マイクの許可を待っています…",
-      recording: "録音中 · マイクを押すと終了",
+      recording: "録音中。停止すると文字にします。",
       processing: "話した内容を文字にしています…",
       ready: "認識した内容を入力欄で確認してください",
       error: "音声入力に失敗しました。文字で入力できます。",
     };
-    this.required("#voice-input-status-summary").textContent = status.code === "transcription_busy"
-      ? "前の音声を処理中です。少し待って録り直してください。"
-      : status.action === "retry"
-        ? "音声入力に接続できません。↻ で再接続できます。" : summaries[status.state];
+    const summary = this.required("#voice-input-status-summary");
+    if (status.code === "transcription_busy") {
+      summary.textContent = "前の音声を処理中です。少し待って録り直してください。";
+    } else if (status.action === "retry") {
+      const hint = document.createElement("span");
+      hint.style.whiteSpace = "nowrap";
+      hint.textContent = "↻ で再接続";
+      summary.replaceChildren("音声入力に接続できません。", hint);
+    } else {
+      summary.textContent = summaries[status.state];
+    }
 
     const labels = {
       start: "音声で入力",
@@ -550,13 +626,19 @@ export class UIController {
       retry: "音声入力に再接続",
     } as const;
     button.setAttribute("aria-label", labels[status.action]);
-    button.title = labels[status.action];
+    if (status.action === "retry") button.setAttribute("aria-describedby", "voice-input-status-summary");
+    else button.removeAttribute("aria-describedby");
+    button.removeAttribute("title");
     button.dataset["action"] = status.action;
-    button.innerHTML = icon(status.action === "retry" ? "retry" : "microphone");
+    const activeLabel = status.state === "recording" ? "録音中"
+      : status.state === "processing" ? "文字起こし" : status.state === "requesting" ? "許可待ち" : "";
+    this.required("#dictation-announcement").textContent = activeLabel || status.state === "ready"
+      ? summaries[status.state] : "";
+    button.innerHTML = icon(status.action === "retry" ? "retry" :
+      status.action === "stop" || status.action === "cancel" ? "stop" : "microphone")
+      + (activeLabel ? `<span>${activeLabel}</span>` : "");
     button.classList.toggle("is-active", status.state === "recording");
-    if (["requesting", "recording", "processing", "error"].includes(status.state)) {
-      this.required<HTMLDetailsElement>("#voice-tools").open = true;
-    }
+
     this.syncDialogueControls();
     this.syncSpeechControl();
     this.updateDeveloperPanel();
@@ -642,7 +724,18 @@ export class UIController {
   private registerEvents(): void {
     const signal = this.abortController.signal;
     const input = this.required<HTMLInputElement>("#model-file");
+    wireRoomTools(this.root, signal);
     this.registerSettingsEvents(signal);
+    const dock = this.required(".dialogue-dock");
+    const shell = this.required(".app-shell");
+    const measure = (): void => {
+      const distance = shell.getBoundingClientRect().bottom - dock.getBoundingClientRect().top;
+      shell.style.setProperty("--room-dock", Math.ceil(distance) + "px");
+    };
+    const size = new ResizeObserver(measure);
+    size.observe(dock);
+    size.observe(shell);
+    signal.addEventListener("abort", () => size.disconnect(), { once: true });
     this.root.querySelectorAll<HTMLButtonElement>("[data-pick-model]").forEach((button) => {
       button.addEventListener("click", () => input.click(), { signal });
     });
@@ -664,11 +757,6 @@ export class UIController {
 
     this.registerDialogueEvents(signal);
     this.registerPersistentMemoryEvents(signal);
-    this.required<HTMLButtonElement>("#conversation-reset").addEventListener(
-      "click",
-      () => this.actions?.resetConversation(),
-      { signal },
-    );
     this.required<HTMLSelectElement>("#response-style-select").addEventListener(
       "change",
       (event) => this.actions?.setResponseStyle((event.currentTarget as HTMLSelectElement).value as ResponseStyle),
@@ -679,6 +767,11 @@ export class UIController {
       () => this.actions?.toggleSpeech(),
       { signal },
     );
+    this.required("#voice-input-retry").addEventListener("click", () => {
+      if (this.voiceInputAction !== "retry") return;
+      this.required("#voice-input-status-message").focus();
+      this.actions?.reconnectVoiceInput();
+    }, { signal });
     this.required<HTMLButtonElement>("#voice-input-control").addEventListener(
       "click",
       () => this.actions?.toggleVoiceInput(),
@@ -700,7 +793,9 @@ export class UIController {
         "click",
         () => {
           const state = button.dataset["characterState"] as CharacterState | undefined;
-          if (state) this.actions?.setState(state);
+          if (!state || this.previewBusy()) return;
+          this.actions?.setState(state);
+          if (this.modelDiagnostics && state !== "idle") showMotionPreview(button, button.textContent ?? "");
         },
         { signal },
       );
@@ -714,53 +809,98 @@ export class UIController {
 
   private registerSettingsEvents(signal: AbortSignal): void {
     const dialog = this.required<HTMLDialogElement>("#settings-dialog");
-    const tabs = Array.from(this.root.querySelectorAll<HTMLButtonElement>("[data-settings-tab]"));
+    const mobile = window.matchMedia("(max-width: 700px)");
+    // Modal dialogs make the composer inert. Forward only a still-valid stop,
+    // never a control whose meaning has returned to send, record or replay.
+    for (const panel of [dialog, this.required<HTMLDialogElement>("#vision-dialog")]) {
+      const actions = document.createElement("div");
+      actions.className = "history-actions panel-stops";
+      for (const { key, label, selector } of DIALOGUE_STOPS) {
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.dataset["panelStop"] = key;
+        stop.innerHTML = icon(key === "speech" ? "stop" : key === "recording" ? "microphone" : "close");
+        stop.append(label);
+        stop.addEventListener("click", () => {
+          const control = this.root.querySelector<HTMLButtonElement>(selector);
+          if (!panel.open || !control || control.disabled || control.hidden) return;
+          control.click();
+          panel.focus({ preventScroll: true });
+        }, { signal });
+        actions.append(stop);
+      }
+      panel.append(actions);
+    }
+    const notebook = (): boolean => dialog.hasAttribute("data-notebook");
     let opener: HTMLElement | null = null;
-    const selectTab = (name: string): void => {
-      if (name === "voice") this.actions?.loadVoices();
-      tabs.forEach((tab) => {
-        const selected = tab.dataset["settingsTab"] === name;
-        tab.setAttribute("aria-selected", String(selected));
-        tab.tabIndex = selected ? 0 : -1;
-        this.required(`#${tab.getAttribute("aria-controls")}`).hidden = !selected;
-      });
-      this.required(".settings-body").scrollTop = 0;
-    };
+    const dismissRemoval = () => this.resetMemoryClearButton();
+    const selectTab = bindSettingsPaper(this.root, signal, () => this.actions?.loadVoices(), dismissRemoval);
+    const focusPane = (name: string) => this.required("#settings-" + name).focus({ preventScroll: true });
     const openSharedMemory = (): void => {
       if (window.location.hash !== "#shared-memory") return;
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      dialog.setAttribute("data-notebook", "");
       selectTab("memory");
       if (!dialog.open) {
-        opener = this.required("[data-settings-target='character']");
+        opener = this.required("#settings-open");
         dialog.append(this.required("#toast"));
         dialog.showModal();
       }
-      tabs.find((tab) => tab.dataset["settingsTab"] === "memory")?.focus();
+      focusPane("memory");
     };
     window.addEventListener("hashchange", openSharedMemory, { signal });
+    dialog.addEventListener("click", event => {
+      const control = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button[data-toggle-wish]") : null;
+      if (!control || control.disabled || !dialog.open || this.required("#settings-personalization").hidden) return;
+      const wish = this.persistentMemories.find(item => item.id === control.dataset["toggleWish"]);
+      if (wish?.automatic_evidence?.origin !== "owner_adaptation" || wish.revision === undefined
+        || wish.revision !== Number(control.dataset["revision"])) return;
+      if (this.actions?.updatePersistentMemory(wish.id, wish.content, {
+        enabled: wish.enabled === false, expected_revision: wish.revision,
+      })) this.required("#policy-use-status").focus({ preventScroll: true });
+    }, { signal });
+    this.required("#memory-open-book").addEventListener("click", () => {
+      dismissRemoval();
+      dialog.setAttribute("data-notebook", "");
+      this.memoryPaper.fromSettings(() => {
+        dialog.removeAttribute("data-notebook");
+        selectTab("memory");
+        this.required("#memory-open-book").focus();
+      });
+      selectTab("memory");
+      focusPane("memory");
+    }, { signal });
+    dialog.addEventListener("edit-memory", event => {
+      if (!(event instanceof CustomEvent) || !dialog.open || typeof event.detail !== "string") return;
+      dialog.setAttribute("data-notebook", "");
+      selectTab("memory");
+      if (!this.memoryPaper.edit(event.detail)) {
+        focusPane("memory");
+        this.showToast("記憶が見つかりません。一覧を更新してください。", "error");
+      }
+    }, { signal });
     queueMicrotask(() => { if (!signal.aborted) openSharedMemory(); });
     this.root.querySelectorAll<HTMLButtonElement>("[data-settings-target]").forEach((button) => {
       button.addEventListener("click", () => {
         opener = button;
-        selectTab(button.dataset["settingsTarget"] ?? "voice");
+        dialog.toggleAttribute("data-notebook", button.id === "room-bookmark");
+        const target = button.id === "settings-open" ? "home" : button.dataset["settingsTarget"] ?? "voice";
+        const inputFault = button.closest("#voice-input-status");
+        selectTab(inputFault ? "voice-input" : target);
         dialog.append(this.required("#toast"));
         dialog.showModal();
+        if (inputFault) {
+          this.required("#paper-title").focus();
+        } else if (target !== "home" && (mobile.matches || notebook())) focusPane(target);
       }, { signal });
     });
-    tabs.forEach((tab, index) => {
-      tab.addEventListener("click", () => selectTab(tab.dataset["settingsTab"] ?? "voice"), { signal });
-      tab.addEventListener("keydown", (event) => {
-        const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
-          : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
-            : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
-        if (next === null) return;
-        event.preventDefault();
-        const nextTab = tabs[next];
-        if (!nextTab) return;
-        selectTab(nextTab.dataset["settingsTab"] ?? "voice");
-        nextTab.focus();
-      }, { signal });
-    });
+    mobile.addEventListener("change", () => {
+      if (!dialog.open) return;
+      // Width only changes the placement of controls; preserve scroll and return target.
+      if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)
+        && !document.activeElement.getClientRects().length) this.required("#settings-close").focus();
+    }, { signal });
+    this.required("#settings-connection-reconnect").addEventListener("click", () => this.actions?.reconnectDialogue(), { signal });
     this.required("#settings-close").addEventListener("click", () => dialog.close(), { signal });
     dialog.addEventListener("keydown", (event) => {
       if (event.key !== "Tab") return;
@@ -780,27 +920,37 @@ export class UIController {
       }
     }, { signal });
     dialog.addEventListener("close", () => {
+      if (dialog.open) return;
+      dismissRemoval();
       this.required(".app-shell").append(this.required("#toast"));
-      opener?.focus();
+      const active = document.activeElement;
+      if (!active || active === document.body || dialog.contains(active)) {
+        if (opener?.closest("#voice-input-status") && !opener.getClientRects().length) {
+          this.required("#voice-input-control").focus();
+        } else opener?.focus();
+      }
     }, { signal });
+  }
+
+  private previewBusy(): boolean {
+    if (!DIALOGUE_STOPS.some(({ selector }) => this.root.querySelector(selector + ":enabled:not([hidden])"))) return false;
+    this.showNotice("録音・応答・読み上げが終わってから試せます。");
+    return true;
   }
 
   private registerPerformancePreviewEvents(signal: AbortSignal): void {
     const emotion = this.required<HTMLSelectElement>("#performance-preview-emotion");
     const gesture = this.required<HTMLSelectElement>("#performance-preview-gesture");
     const motionMode = this.required<HTMLSelectElement>("#performance-motion-mode");
-    const status = this.required("#performance-preview-status");
+    const play = this.required<HTMLButtonElement>("#performance-preview-play");
+    const reset = this.required<HTMLButtonElement>("#performance-preview-reset");
     const intensityButtons = Array.from(
       this.root.querySelectorAll<HTMLButtonElement>("button[data-performance-intensity]"),
     );
     let intensity: number = PERFORMANCE_PREVIEW_INTENSITIES.medium;
 
-    const modeLabel = (): string => {
-      if (motionMode.value === "normal") return "通常動作";
-      if (motionMode.value === "reduced") return "抑制動作";
-      return "OS設定に従う";
-    };
-    const apply = (): void => {
+    play.addEventListener("click", () => {
+      if (this.previewBusy()) return;
       const plan = createPerformancePreviewPlan(
         emotion.value as PerformanceEmotion,
         gesture.value as PerformanceGesture,
@@ -808,8 +958,11 @@ export class UIController {
       );
       this.actions?.previewPerformance(plan);
       this.updatePerformance(plan, "preview");
-      status.textContent = `${performanceEmotionLabel(plan.emotion)}・${Math.round(plan.intensity * 100)}%・${modeLabel()}`;
-    };
+      if (this.modelDiagnostics) {
+        const label = gesture.value === "none" ? emotion.selectedOptions[0] : gesture.selectedOptions[0];
+        showMotionPreview(play, `${label?.textContent ?? "演技"}\u3000${Math.round(plan.intensity * 100)}%`);
+      }
+    }, { signal });
 
     intensityButtons.forEach((button) => {
       button.setAttribute("aria-pressed", String(button.classList.contains("is-active")));
@@ -822,30 +975,26 @@ export class UIController {
             candidate.classList.toggle("is-active", selected);
             candidate.setAttribute("aria-pressed", String(selected));
           });
-          apply();
         },
         { signal },
       );
     });
-    emotion.addEventListener("change", apply, { signal });
-    gesture.addEventListener("change", apply, { signal });
     motionMode.addEventListener(
       "change",
       () => {
         const mode = motionMode.value as ReducedMotionMode;
         const enabled = this.actions?.setReducedMotionMode(mode) ?? mode === "reduced";
         this.updateReducedMotion(enabled, mode);
-        apply();
       },
       { signal },
     );
-    this.required<HTMLButtonElement>("#performance-preview-play").addEventListener("click", apply, { signal });
-    this.required<HTMLButtonElement>("#performance-preview-reset").addEventListener(
+    reset.addEventListener(
       "click",
       () => {
+        if (this.previewBusy()) return;
         this.actions?.restoreAutomaticPerformance();
         this.updatePerformance(null);
-        status.textContent = "会話連動へ戻りました。次の返答で自動選択します。";
+        play.focus({ preventScroll: true });
       },
       { signal },
     );
@@ -854,6 +1003,18 @@ export class UIController {
   private registerDialogueEvents(signal: AbortSignal): void {
     const form = this.required<HTMLFormElement>("#dialogue-form");
     const input = this.required<HTMLTextAreaElement>("#dialogue-input");
+    const keyboard = this.required<HTMLButtonElement>("#keyboard-toggle");
+    keyboard.addEventListener("click", () => {
+      const open = !form.hasAttribute("data-writing");
+      this.setWriting(open);
+      if (open) input.focus({ preventScroll: true });
+    }, { signal });
+    input.addEventListener("focus", () => this.setWriting(true), { signal });
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      this.setWriting(false);
+      keyboard.focus({ preventScroll: true });
+    }, { signal });
     this.required("#dialogue-reconnect").addEventListener("click", () => this.actions?.reconnectDialogue(), { signal });
     form.addEventListener(
       "submit",
@@ -874,6 +1035,9 @@ export class UIController {
       { signal },
     );
     input.addEventListener("input", () => this.resizeComposer(), { signal });
+    window.addEventListener("resize", () => {
+      if (form.hasAttribute("data-writing")) this.resizeComposer();
+    }, { signal });
     input.addEventListener(
       "keydown",
       (event) => {
@@ -886,66 +1050,86 @@ export class UIController {
     );
   }
 
+  private setWriting(value: boolean): void {
+    const keyboard = this.required<HTMLButtonElement>("#keyboard-toggle");
+    this.required("#dialogue-form").toggleAttribute("data-writing", value);
+    keyboard.setAttribute("aria-expanded", String(value));
+    keyboard.setAttribute("aria-label", value ? "入力欄をたたむ" : "文字で話す");
+    if (value) this.resizeComposer();
+  }
+
   private resizeComposer(): void {
     const input = this.required<HTMLTextAreaElement>("#dialogue-input");
+    input.removeAttribute("data-multiline");
     input.style.height = "auto";
+    input.toggleAttribute("data-multiline", input.scrollHeight > 44);
     input.style.height = `${Math.min(128, input.scrollHeight)}px`;
   }
 
   private registerPersistentMemoryEvents(signal: AbortSignal): void {
-    const form = this.required<HTMLFormElement>("#persistent-memory-form");
-    const input = this.required<HTMLTextAreaElement>("#persistent-memory-input");
-    const category = this.required<HTMLSelectElement>("#persistent-memory-category");
-    form.addEventListener(
-      "submit",
-      (event) => {
-        event.preventDefault();
-        const facet = category.value as MemoryFacet;
-        const options = facet === "general" ? undefined : { kind: facet === "detail" ? "episodic" : "semantic", facet } as const;
-        if (this.actions?.addPersistentMemory(input.value, options)) input.value = "";
-      },
-      { signal },
-    );
     this.required<HTMLButtonElement>("#persistent-memory-refresh").addEventListener(
       "click",
       () => this.actions?.refreshPersistentMemories(),
       { signal },
     );
     const clearButton = this.required<HTMLButtonElement>("#persistent-memory-clear");
-    clearButton.addEventListener(
-      "click",
-      () => {
-        if (!this.clearMemoryArmed) {
-          this.clearMemoryArmed = true;
-          clearButton.textContent = "もう一度押して全削除";
-          window.setTimeout(() => this.resetMemoryClearButton(), 5000);
-          return;
-        }
-        if (this.actions?.clearPersistentMemories()) this.resetMemoryClearButton();
-      },
-      { signal },
-    );
+    const dialog = this.required<HTMLDialogElement>("#settings-dialog");
+    const cancel = this.required("#memory-clear-cancel");
+    clearButton.addEventListener("click", () => {
+      this.clearMemoryArmed = true;
+      dialog.setAttribute("data-clear-confirm", "");
+      this.required("#memory-preferences").hidden = true;
+      this.required("#memory-clear-count").textContent = this.persistentMemories.length + "件";
+      this.required("#memory-clear-check").hidden = false;
+      cancel.focus();
+    }, { signal });
+    const keep = (): void => {
+      this.resetMemoryClearButton();
+      clearButton.focus();
+    };
+    cancel.addEventListener("click", keep, { signal });
+    dialog.addEventListener("cancel", event => {
+      if (!this.clearMemoryArmed) return;
+      event.preventDefault();
+      keep();
+    }, { signal });
+    this.required("#memory-clear-now").addEventListener("click", () => {
+      if (!this.clearMemoryArmed || clearButton.disabled || !dialog.open) return;
+      if (this.actions?.clearPersistentMemories()) {
+        this.resetMemoryClearButton();
+        this.required("#memory-open-book").focus();
+      }
+    }, { signal });
+  }
+
+  // The controller releases manual overrides on a new state or performance.
+  private clearManualExpression(): void {
+    this.required<HTMLSelectElement>("#expression-select").value = "";
+    this.required("#expression-level").hidden = true;
   }
 
   private registerExpressionEvents(signal: AbortSignal): void {
     const select = this.required<HTMLSelectElement>("#expression-select");
     const weight = this.required<HTMLInputElement>("#expression-weight");
     const output = this.required<HTMLOutputElement>("#expression-weight-output");
+    const reset = this.required<HTMLButtonElement>("#expression-reset");
 
     const apply = (): void => {
       output.value = `${Math.round(Number(weight.value) * 100)}%`;
       const name = select.value || null;
+      this.required("#expression-level").hidden = !name;
       if (!this.actions?.setExpression(name, Number(weight.value))) {
         this.addWarning(`Expressionを適用できませんでした: ${select.value}`);
       }
     };
     select.addEventListener("change", apply, { signal });
     weight.addEventListener("input", apply, { signal });
-    this.required<HTMLButtonElement>("#expression-reset").addEventListener(
+    reset.addEventListener(
       "click",
       () => {
         select.value = "";
-        this.actions?.setExpression(null, 0);
+        apply();
+        select.focus({ preventScroll: true });
       },
       { signal },
     );
@@ -993,12 +1177,10 @@ export class UIController {
 
   private populateExpressionSelect(expressions: readonly string[]): void {
     const select = this.required<HTMLSelectElement>("#expression-select");
-    const weight = this.required<HTMLInputElement>("#expression-weight");
-    const reset = this.required<HTMLButtonElement>("#expression-reset");
     select.replaceChildren();
     const defaultOption = document.createElement("option");
     defaultOption.value = "";
-    defaultOption.textContent = expressions.length ? "状態に合わせて自動選択" : "利用可能なExpressionはありません";
+    defaultOption.textContent = expressions.length ? "自動" : "表情を選べません";
     select.append(defaultOption);
     expressions.forEach((name) => {
       const option = document.createElement("option");
@@ -1008,8 +1190,7 @@ export class UIController {
     });
     const enabled = expressions.length > 0;
     select.disabled = !enabled;
-    weight.disabled = !enabled;
-    reset.disabled = !enabled;
+    this.clearManualExpression();
   }
 
   private syncCameraControls(settings: CameraSettings): void {
@@ -1082,74 +1263,20 @@ export class UIController {
   }
 
   private updatePersistentMemoryCount(count: number): void {
-    this.required("#persistent-memory-count").textContent = `${Math.max(0, count)}件`;
+    const label = `${Math.max(0, count)}件`;
+    this.required("#persistent-memory-count").textContent = label;
+    this.required("#settings-summary-memory").textContent = this.memoryAvailable ? label : "接続を確認";
   }
 
-  private createPersistentMemoryItem(memory: PersistentMemoryItem): HTMLElement {
-    const item = document.createElement("article");
-    item.className = "persistent-memory-item";
-    item.dataset["memoryId"] = memory.id;
-    const editor = document.createElement("textarea");
-    editor.value = memory.content;
-    editor.maxLength = 500;
-    editor.rows = 2;
-    editor.setAttribute("aria-label", `長期記憶: ${memory.content}`);
-    const meta = document.createElement("small");
-    const kind = memory.kind === "episodic" ? "出来事" : memory.kind === "semantic" ? "事実・好み" : null;
-    const origin = memory.source === "explicit" ? "会話で明示" : "手動登録";
-    meta.append([kind, origin, memory.enabled === false ? "利用停止中" : null, `参照 ${memory.use_count}回`]
-      .filter(Boolean).join("・"));
-    const reference = document.createElement("span");
-    reference.dataset["memoryReference"] = memory.id;
-    reference.hidden = true;
-    meta.append(reference);
-    const actions = document.createElement("div");
-    actions.className = "persistent-memory-item-actions";
-    const save = document.createElement("button");
-    save.type = "button";
-    save.textContent = "保存";
-    save.addEventListener(
-      "click",
-      () => this.actions?.updatePersistentMemory(
-        memory.id, editor.value, memory.revision === undefined ? undefined : { expected_revision: memory.revision },
-      ),
-      { signal: this.abortController.signal },
-    );
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "is-danger";
-    remove.textContent = "削除";
-    remove.addEventListener(
-      "click",
-      () => this.actions?.deletePersistentMemory(memory.id),
-      { signal: this.abortController.signal },
-    );
-    actions.append(save);
-    if (memory.enabled !== undefined && memory.revision !== undefined) {
-      const enabled = memory.enabled;
-      const revision = memory.revision;
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.textContent = enabled ? "利用停止" : "利用を再開";
-      toggle.addEventListener("click", () => this.actions?.updatePersistentMemory(memory.id, memory.content, {
-        enabled: !enabled, expected_revision: revision,
-      }), { signal: this.abortController.signal });
-      actions.append(toggle);
-    }
-    actions.append(remove);
-    item.append(editor, meta, actions);
-    return item;
-  }
 
   private syncPersistentMemoryControls(): void {
     const disabled = !this.memoryAvailable || this.dialogueChecking || this.dialogueBusy || this.persistentMemoryBusy;
     this.appliedDialoguePanel.setBusy(disabled);
-    this.required<HTMLTextAreaElement>("#persistent-memory-input").disabled = disabled;
-    this.required<HTMLSelectElement>("#persistent-memory-category").disabled = disabled;
-    this.required<HTMLButtonElement>("#persistent-memory-form button").disabled = disabled;
+    this.memoryPaper.setDisabled(disabled);
     this.required<HTMLButtonElement>("#persistent-memory-refresh").disabled = disabled;
     this.required<HTMLButtonElement>("#persistent-memory-clear").disabled = disabled || !this.persistentMemories.length;
-    this.root.querySelectorAll<HTMLElement>("#persistent-memory-list textarea, #persistent-memory-list button").forEach(
+    this.required<HTMLButtonElement>("#memory-clear-now").disabled = disabled || !this.persistentMemories.length;
+    this.root.querySelectorAll<HTMLElement>("button[data-toggle-wish]").forEach(
       (control) => {
         (control as HTMLTextAreaElement | HTMLButtonElement).disabled = disabled;
       },
@@ -1157,9 +1284,11 @@ export class UIController {
   }
 
   private resetMemoryClearButton(): void {
+    if (!this.clearMemoryArmed) return;
     this.clearMemoryArmed = false;
-    const button = this.required<HTMLButtonElement>("#persistent-memory-clear");
-    button.textContent = "すべて削除";
+    this.required("#settings-dialog").removeAttribute("data-clear-confirm");
+    this.required("#memory-preferences").hidden = false;
+    this.required("#memory-clear-check").hidden = true;
   }
 
   private showToast(message: string, type: "notice" | "error"): void {
@@ -1175,24 +1304,37 @@ export class UIController {
   private syncDialogueControls(): void {
     const voiceBusy = this.isVoiceInputBusy();
     const disabled = !this.dialogueBackendReachable || this.dialogueChecking || this.dialogueBusy || voiceBusy;
-    this.required<HTMLTextAreaElement>("#dialogue-input").disabled = this.dialogueBusy || voiceBusy;
+    // Recognized text is appended to the *current* draft; editing while ASR runs is safe.
+    // Sending remains locked until recognition completes and the user reviews the result.
+    this.required<HTMLTextAreaElement>("#dialogue-input").disabled =
+      this.dialogueBusy || (voiceBusy && this.voiceInputState !== "processing");
     this.required<HTMLButtonElement>("#dialogue-submit").disabled =
       !this.dialogueBusy && (!this.dialogueReady || this.dialogueChecking || voiceBusy);
     this.updateDialogueRecovery();
-    this.required<HTMLButtonElement>("#voice-input-control").disabled =
-      !this.dialogueBackendReachable || this.dialogueBusy || this.voiceInputAction === "none";
+    // A microphone retry cannot reconnect Core. Keep only the room's Core
+    // recovery action until it can actually reach the recognition service.
+    const control = this.required<HTMLButtonElement>("#voice-input-control");
+    control.disabled = !this.dialogueBackendReachable || this.dialogueBusy || this.voiceInputAction === "none";
+    control.hidden = this.voiceInputAction === "retry" && !this.dialogueBackendReachable;
+    if (this.voiceInputAction === "retry") this.required("#voice-input-status").hidden = control.hidden;
+    const retry = this.required<HTMLButtonElement>("#voice-input-retry");
+    const coreOffline = !this.dialogueBackendReachable && !this.dialogueChecking;
+    retry.hidden = this.voiceInputAction !== "retry" || coreOffline;
+    retry.disabled = disabled;
+    this.required("#voice-input-target").hidden = retry.hidden;
+    this.required("#voice-input-core").hidden = !coreOffline;
     this.required<HTMLSelectElement>("#microphone-select").disabled =
       disabled || this.microphoneOptionCount <= 1;
     this.required<HTMLInputElement>("#voice-auto-stop").disabled =
       disabled || this.voiceInputAction === "none";
-    this.required<HTMLButtonElement>("#conversation-reset").disabled = disabled;
+    this.presentation.setCanReset(!disabled);
     this.required<HTMLSelectElement>("#response-style-select").disabled = this.dialogueBusy || voiceBusy;
     this.syncPersistentMemoryControls();
   }
 
   private syncSpeechControl(): void {
     this.required<HTMLButtonElement>("#speech-control").disabled =
-      this.speechAction === "none" || this.dialogueBusy || this.isVoiceInputBusy();
+      this.speechAction === "none" || (this.speechAction !== "stop" && (this.dialogueBusy || this.isVoiceInputBusy()));
   }
 
   private isVoiceInputBusy(): boolean {

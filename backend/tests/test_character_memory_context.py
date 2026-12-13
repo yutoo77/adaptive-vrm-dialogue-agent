@@ -223,6 +223,39 @@ def test_updated_record_text_is_current_edition_without_inventing_an_effective_d
     assert "訂正理由・以前の値・本人の状態が変化した時刻ではありません" in instructions
 
 
+@pytest.mark.parametrize(("prefix", "historical"), [
+    ("", False),
+    ("「昨日は雨」っていうのは例文だよ。", False),
+    ("メモに『2026年11月28日』とあるけど、例文だよ。", False),
+    ("“先週の予定”はただの見出し。", False),
+    ("`2026-11-28` は形式例だよ。", False),
+    ("「メモの『昨日』は例」と説明があるよ。", False),
+    ("『2026年11月28日』時点の記述は例文だよ。", False),
+    ("当時の", True),
+    ("2026年11月28日の", True),
+    ("「2026年11月28日」時点の", True),
+])
+def test_quoted_time_examples_do_not_select_historical_memory(prefix: str, historical: bool) -> None:
+    start = datetime(2026, 11, 28, tzinfo=UTC)
+    cutoff = datetime(2026, 11, 29, tzinfo=UTC)
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    store = PersistentMemoryStore(":memory:", clock=lambda: now)
+    try:
+        former, _ = store.create("紙灯台模型の台紙の色は朱色。", timeline=MemoryTimeline(
+            topic="紙灯台模型", attribute="台紙の色", valid_from=start, valid_until=cutoff,
+        ))
+        current, _ = store.create("紙灯台模型の台紙の色は緑色。", timeline=MemoryTimeline(
+            topic="紙灯台模型", attribute="台紙の色", valid_from=cutoff,
+        ))
+        question = prefix + "「『紙灯台模型』」の台紙の色を教えて。"
+        plan = plan_memory_query(question, (), "general")
+        result = asyncio.run(MemoryRetriever(store).retrieve(question, plan=plan))
+        assert (plan.temporal == "past" or plan.on_date is not None) is historical
+        assert [snippet.id for snippet in result.snippets] == [former.id if historical else current.id]
+    finally:
+        store.close()
+
+
 def test_revalidation_refreshes_temporal_status_without_inventing_a_new_revision() -> None:
     date = datetime(2026, 11, 29, tzinfo=UTC)
     end = datetime(2026, 12, 1, tzinfo=UTC)

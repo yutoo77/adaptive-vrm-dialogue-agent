@@ -21,7 +21,7 @@ export class TranscriptionClient {
     private readonly timeoutMs = 120_000,
   ) {}
 
-  public async getHealth(signal?: AbortSignal): Promise<TranscriptionHealth> {
+  public async getHealth(signal?: AbortSignal, onRetry?: () => void): Promise<TranscriptionHealth> {
     // Only this read-only probe retries. Never repeat a recording upload automatically.
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -32,6 +32,7 @@ export class TranscriptionClient {
         return payload;
       } catch (error: unknown) {
         if (attempt >= 1 || signal?.aborted || !canRetryHealth(error)) throw error;
+        onRetry?.();
         await waitForHealthRetry(signal);
       }
     }
@@ -78,10 +79,11 @@ export class TranscriptionClient {
     } catch (error: unknown) {
       if (parentSignal?.aborted) throw parentSignal.reason;
       if (controller.signal.aborted) {
-        throw new TranscriptionApiError("音声認識が時間内に完了しませんでした。", 504, "client_timeout");
+        const message = path === "/transcription/health" ? "音声入力の接続確認がタイムアウトしました。" : "音声認識が時間内に完了しませんでした。";
+        throw new TranscriptionApiError(message, 504, "client_timeout");
       }
       if (error instanceof TranscriptionApiError) throw error;
-      throw new TranscriptionApiError("音声認識Backendへ接続できませんでした。起動状態を確認してください。", null, "client_unreachable");
+      throw new TranscriptionApiError("音声入力の接続先（Adaptive Core）に届きません。起動状態を確認してください。", null, "client_unreachable");
     } finally {
       globalThis.clearTimeout(timeout);
       parentSignal?.removeEventListener("abort", abortFromParent);

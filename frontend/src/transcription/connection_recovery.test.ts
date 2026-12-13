@@ -38,9 +38,11 @@ describe("health request recovery", () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("<html>starting</html>"))
       .mockResolvedValueOnce(new Response(JSON.stringify(HEALTH)));
-    const pending = expect(new TranscriptionClient(fetcher).getHealth()).resolves.toEqual(HEALTH);
+    const retrying = vi.fn();
+    const pending = expect(new TranscriptionClient(fetcher).getHealth(undefined, retrying)).resolves.toEqual(HEALTH);
     await vi.advanceTimersByTimeAsync(400);
     await pending;
+    expect(retrying).toHaveBeenCalledTimes(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher).toHaveBeenCalledWith("/api/transcription/health", expect.objectContaining({
       method: "GET", cache: "no-store",

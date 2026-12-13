@@ -34,13 +34,21 @@ from app.memory_timeline import includes_past, overlapping_series, state_series,
 from app.persistent_memory import PersistentMemory, PersistentMemoryStore, normalize_for_retrieval
 from app.shared_decision_recall import (
     DecisionScope,
+    VisualEpisodeRecall,
     decision_scope,
+    declines_prior_decision,
+    is_local_visual_decision,
+    is_outbound_visual_episode,
+    is_owner_text_decision,
     is_shared_decision,
+    named_decision_aliases,
     requires_shared_decision_evidence,
+    visual_episode_visible,
 )
 
 RetrievalReason = Literal["direct_recall", "lexical", "semantic", "hybrid", "approved_field"]
 RetrievalMode = Literal["lexical", "dense", "hybrid"]
+EpisodePermission = Literal["none", "owner_text", "foreground_openai", "local"]
 _EMBED_BATCH_LIMIT = 16
 _MODEL_THRESHOLDS = {"embeddinggemma": 0.40, "bge-m3": 0.55}
 _DENSE_RUNNER_UP_MARGIN = 0.045
@@ -137,6 +145,8 @@ class RetrievalResult:
     window: MemoryQuery | None = None
     fields: tuple[FieldSlot, ...] | None = None
     decision_scope: DecisionScope | None = None
+    implicit_episode: tuple[str, str, EpisodePermission] | None = None
+    visual_episode_recall: VisualEpisodeRecall = "local"
 
 
 class MemoryRetriever:
@@ -162,14 +172,18 @@ class MemoryRetriever:
         self._embedding_lane = asyncio.Lock()
 
     def retrieve_shared_decision(
-        self, message: str, query: MemoryQuery, topics: tuple[str, ...],
+        self, message: str, query: MemoryQuery, topics: tuple[str, ...], *,
+        visual_episode_recall: VisualEpisodeRecall = "local",
     ) -> RetrievalResult | None:
-        scope = decision_scope(message, topics, query.on_date, self.store.clock_now())
+        rows = tuple(
+            row for row in self.store.active() if visual_episode_visible(row, visual_episode_recall)
+        )
+        aliases = named_decision_aliases(message, rows) if not topics else ()
+        scope = decision_scope(message, topics, query.on_date, self.store.clock_now(), aliases=aliases)
         if scope is None:
             if not requires_shared_decision_evidence(message):
                 return None
             return RetrievalResult(query_mode="shared_decision", selection="missing_evidence")
-        rows = self.store.active()
         # Keep the old named-recall path where dates are unspecific. For "yesterday" an
         # undated note with the same label cannot substitute for a removed decision.
         if scope.topics and not any(
@@ -180,7 +194,8 @@ class MemoryRetriever:
             return None
         if len(scope.topics) > 1:
             return RetrievalResult(query_mode="shared_decision", selection="ambiguous")
-        return self.revalidate(self._resolve_decision_scope(scope, rows))
+        return self.revalidate(replace(self._resolve_decision_scope(scope, rows),
+                                       visual_episode_recall=visual_episode_recall))
 
     def _resolve_decision_scope(self, scope: DecisionScope, rows: tuple[PersistentMemory, ...]) -> RetrievalResult:
         matches = [row for row in rows if scope.matches(row)]
@@ -196,7 +211,8 @@ class MemoryRetriever:
 
     async def retrieve(
         self, query: str, limit: int = 3, *, strategy: RetrievalMode = "hybrid", plan: MemoryQuery | None = None,
-        fields_only: bool = False,
+        fields_only: bool = False, episode_permission: EpisodePermission = "none",
+        visual_episode_recall: VisualEpisodeRecall = "local",
     ) -> RetrievalResult:
         if plan and plan.mode == "no_retrieval":
             return RetrievalResult(query_mode=plan.mode)
@@ -207,7 +223,8 @@ class MemoryRetriever:
             return RetrievalResult(query_mode=query_mode)
         limit = max(1, min(5, limit))
         at = self.store.clock_now()
-        snapshot = self.store.active(include_historical=True)
+        snapshot = tuple(row for row in self.store.active(include_historical=True)
+                         if visual_episode_visible(row, visual_episode_recall))
         # Keep only the time/scene constraint for later revalidation, not a copy of the query text.
         window = replace(plan, text="", required_topics=()) if plan else None
         strengths = {
@@ -219,16 +236,22 @@ class MemoryRetriever:
         if is_inventory_request(normalize_for_retrieval(query)):
             if fields_only:
                 return RetrievalResult(query_mode=query_mode)
+            if visual_episode_recall != "local":
+                # The new grant is for a relevant shared experience, not a memory dump.
+                visible = tuple(row for row in visible if not is_local_visual_decision(row))
             return self.revalidate(replace(_selected(
                 [(m, 1.0, "direct_recall") for m in visible], limit, considered=len(visible), at=at,
-            ), query_mode=query_mode, window=window))
-        # Shared decisions describe one experience, not a stored preference for today's task.
-        # Only the explicit decision lane can select them; ordinary ranking never forwards them.
+            ), query_mode=query_mode, window=window, visual_episode_recall=visual_episode_recall))
+        # Episodes can provide context, never stand in for typed fields or current facts.
+        # Only dialogue supplies the additional permission; background callers default to none.
+        episodes = tuple(
+            row for row in visible if _episode_allowed(row, episode_permission, at)
+        ) if not declines_prior_decision(query) else ()
         snapshot = tuple(item for item in snapshot if not is_shared_decision(item))
         visible = tuple(item for item in visible if not is_shared_decision(item))
         requirement = EvidenceQuery.classify(
             query[:1000], bounded_query, visible, plan,
-            topic_catalog=tuple(item.timeline.topic for item in snapshot if item.timeline.topic),
+            topic_catalog=tuple(item.timeline.topic for item in (*snapshot, *episodes) if item.timeline.topic),
         )
         if requirement.bypass:
             return RetrievalResult(
@@ -293,7 +316,15 @@ class MemoryRetriever:
             and (not requested_attributes or _label_key(row.timeline.attribute) in requested_attributes
                  or row.id in decisions)
         )
-        if not memories:
+        matches_by_topic = {_label_key(label) for label in requirement.known_topics}
+        episode_candidates = tuple(
+            row for row in episodes if requirement.supports(row, require_facet=False)
+            and (not matches_by_topic or _label_key(row.timeline.topic) in matches_by_topic)
+        ) if (
+            not requested_attributes and not requirement.facets and not compound and not past_decision
+            and (plan is None or plan.temporal != "current")
+        ) else ()
+        if not (memories or episode_candidates):
             return RetrievalResult(
                 query_mode=query_mode, considered=len(visible), excluded=len(visible), selection="missing_evidence",
             )
@@ -305,6 +336,9 @@ class MemoryRetriever:
         _use_declared_labels(lexical, memories, requirement, requested_attributes)
         for row_id, score in decisions.items():
             lexical[row_id] = max(lexical[row_id], score)
+        for row in episode_candidates:
+            # Prefer a declared subject as an index key; semantic matches without it need a strong vector margin.
+            lexical[row.id] = .65 if _label_key(row.timeline.topic) in matches_by_topic else 0.0
 
         conflicted = overlapping_series(visible, plan, at)
 
@@ -314,9 +348,9 @@ class MemoryRetriever:
         if self.provider is not None and strategy != "lexical":
             try:
                 async with asyncio.timeout(self.timeout_seconds), self._embedding_lane:
-                    dense = await self._embed(bounded_query, memories, lexical)
+                    dense = await self._embed(bounded_query, (*memories, *episode_candidates), lexical)
                 mode = strategy
-                if len(dense) < len(memories):
+                if len(dense) < len(memories) + len(episode_candidates):
                     fallback = "partial_index"
             except TimeoutError:
                 fallback = "embedding_timeout"
@@ -364,16 +398,29 @@ class MemoryRetriever:
                     query_mode=query_mode, selection="ambiguous",
                 )
             ranked = paired
-        result = _selected(ranked, limit, mode, fallback, considered=len(visible), at=at)
+        episode = _supporting_episode(
+            episode_candidates, matches_by_topic, dense, threshold=max(.72, self.dense_threshold + .1),
+        )
+        implicit_episode = None
+        if episode is not None and len(ranked) < limit:
+            row = episode[0]
+            ranked.append(episode)  # Supplemental, behind any applicable current facts.
+            assert row.timeline.topic is not None
+            implicit_episode = (row.id, row.timeline.topic, episode_permission)
+        result = _selected(ranked, limit, mode, fallback, considered=len(visible) + len(episode_candidates), at=at)
         if topical_scores is not None and not result.hits:
             result = replace(result, selection="missing_evidence")
-        return self.revalidate(replace(result, query_mode=query_mode, window=window))
+        return self.revalidate(replace(result, query_mode=query_mode, window=window, implicit_episode=implicit_episode,
+                                       visual_episode_recall=visual_episode_recall))
 
     def revalidate(self, result: RetrievalResult) -> RetrievalResult:
         if not result.hits:
             return result
         if result.decision_scope is not None:
-            current = self._resolve_decision_scope(result.decision_scope, self.store.active())
+            rows = tuple(row for row in self.store.active()
+                         if visual_episode_visible(row, result.visual_episode_recall))
+            current = replace(self._resolve_decision_scope(result.decision_scope, rows),
+                              visual_episode_recall=result.visual_episode_recall)
             if current.hits != result.hits or current.snippets != result.snippets:
                 # In-flight results cannot switch to a newly approved or edited decision.
                 return replace(
@@ -391,6 +438,7 @@ class MemoryRetriever:
             available = tuple(
                 row for row in self.store.active(include_historical=includes_past(result.window))
                 if temporal_match(row, result.window, at) is not None
+                and visual_episode_visible(row, result.visual_episode_recall)
             )
             if result.fields:
                 still_selected = select_field_evidence(
@@ -411,6 +459,16 @@ class MemoryRetriever:
             snippets = tuple(_snippet(rows[item.id], at) for item in result.snippets if item.id in rows)
         else:
             valid = self.store.current_versions(versions)
+        if result.implicit_episode:
+            episode_id, topic, permission = result.implicit_episode
+            at = self.store.clock_now()
+            competing = [
+                row.id for row in self.store.active() if _episode_allowed(row, permission, at)
+                and temporal_match(row, result.window, at) is not None
+                and _label_key(row.timeline.topic) == _label_key(topic)
+            ]
+            if competing != [episode_id]:
+                valid.discard(episode_id)
         hits = tuple(hit for hit in result.hits if hit.id in valid)
         if result.fields and len(hits) != len(result.hits):
             return replace(result, hits=(), snippets=(), excluded=result.considered, selection="missing_evidence")
@@ -468,6 +526,36 @@ class MemoryRetriever:
             for memory_id, vector in vectors.items()
         }
 
+    async def bounded_semantic_scores(
+        self, query: str, rows: tuple[PersistentMemory, ...], *, timeout: float = 1.0,
+    ) -> dict[tuple[str, int], float]:
+        """On-device, uncached comparison. Never reinsert vectors for deleted versions."""
+        scores = await self.bounded_text_scores(query, tuple(row.content for row in rows), timeout=timeout)
+        return {(row.id, row.revision): score for row, score in zip(rows, scores, strict=True)} if scores else {}
+
+    async def bounded_text_scores(self, query: str, documents: tuple[str, ...], *, timeout: float) -> tuple[float, ...]:
+        """Reusable local comparison with no persistent cache."""
+        provider = self.provider
+        if provider is None or not documents or len(documents) > _EMBED_BATCH_LIMIT:
+            return ()
+        try:
+            async with asyncio.timeout(timeout), self._embedding_lane:
+                identity = await provider.cache_identity()
+                dimensions = provider.dimensions
+                vectors = await provider.embed(query[:1000], documents)
+                if len(vectors) != len(documents) + 1 or identity != await provider.cache_identity():
+                    return ()
+                reference = _unit_vector(vectors[0], dimensions)
+                return tuple(
+                    math.fsum(
+                        a * b for a, b in zip(reference, _unit_vector(vector, dimensions), strict=True)
+                    )
+                    for vector in vectors[1:]
+                )
+        except (TimeoutError, EmbeddingError, httpx.HTTPError, AttributeError, KeyError,
+                TypeError, ValueError, OverflowError):
+            return ()
+
 
 def _unit_vector(vector: tuple[float, ...], dimensions: int) -> tuple[float, ...]:
     if len(vector) != dimensions or not all(
@@ -483,6 +571,32 @@ def _unit_vector(vector: tuple[float, ...], dimensions: int) -> tuple[float, ...
 def _has_close_neighbor(top: PersistentMemory, dense: dict[str, float]) -> bool:
     score = dense[top.id]
     return any(score - value < _DENSE_RUNNER_UP_MARGIN for row_id, value in dense.items() if row_id != top.id)
+
+
+def _episode_allowed(row: PersistentMemory, permission: EpisodePermission, at: datetime) -> bool:
+    occurred_at = row.timeline.occurred_at
+    return (
+        is_shared_decision(row) and occurred_at is not None and occurred_at <= at and row.timeline.topic is not None
+        and (
+            permission == "local"
+            or (permission in {"owner_text", "foreground_openai"} and is_owner_text_decision(row))
+            or (permission == "foreground_openai" and is_outbound_visual_episode(row))
+        )
+    )
+
+
+def _supporting_episode(
+    rows: tuple[PersistentMemory, ...], named: set[str | None], dense: dict[str, float], *, threshold: float,
+) -> tuple[PersistentMemory, float, RetrievalReason] | None:
+    if named:
+        return (rows[0], .65, "lexical") if len(rows) == 1 else None
+    scored = sorted(((dense.get(row.id, -1.0), row) for row in rows), key=lambda pair: pair[0], reverse=True)
+    if not scored or scored[0][0] < threshold:
+        return None
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < _DENSE_RUNNER_UP_MARGIN:
+        return None
+    score, row = scored[0]
+    return row, score, "semantic"
 
 
 def _declared_attributes(rows: tuple[PersistentMemory, ...], requirement: EvidenceQuery) -> set[str]:
@@ -606,6 +720,7 @@ def _snippet(memory: PersistentMemory, at: datetime) -> MemorySnippet:
         kind=memory.kind, horizon=timeline.horizon, topic=timeline.topic, scope=timeline.scope,
         occurred_at=timeline.occurred_at.isoformat() if timeline.occurred_at else None,
         reviewed_summary=bool(memory.lineage),
+        learning_origin=memory.automatic_evidence.origin if memory.automatic_evidence else None,
         recorded_at=memory.created_at,
         attribute=timeline.attribute,
         valid_from=timeline.valid_from.isoformat() if timeline.valid_from else None,

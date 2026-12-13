@@ -5,8 +5,8 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -15,14 +15,16 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from app.adaptive_contract import ApprovedAdaptation
-from app.behavior_store import BehaviorStore
+from app.adaptive_contract import ApprovedAdaptation, PreferenceSlot, preference_slot
+from app.automatic_evidence import AutomaticMemoryEvidence
+from app.behavior_store import BehaviorStore, PreferenceAdmission, PreferenceGuard
 from app.conversation import MemorySnippet
 from app.longitudinal_memory import (
     MAX_CONSOLIDATION_SOURCES,
     SHARED_DECISION_ATTRIBUTE,
     MemorySourceRef,
     MemoryTimeline,
+    shared_decision_content,
 )
 
 MemorySource = Literal["manual", "explicit"]
@@ -74,6 +76,7 @@ class PersistentMemory:
     adaptation: ApprovedAdaptation | None = None
     timeline: MemoryTimeline = MemoryTimeline()
     lineage: tuple[MemorySourceRef, ...] = ()
+    automatic_evidence: AutomaticMemoryEvidence | None = None
 
     @property
     def content_hash(self) -> str:
@@ -82,6 +85,79 @@ class PersistentMemory:
 
 class MemoryRevisionError(ValueError):
     """The reviewed row is no longer the current version."""
+
+
+class InactiveMemoryError(ValueError):
+    """An existing disabled or expired entry must not count as a new save."""
+
+
+def _owner_policy_slots(item: PersistentMemory | None) -> set[PreferenceSlot]:
+    if (item is None or (item.kind, item.facet) != ("semantic", "preference")
+            or (item.adaptation is not None and item.adaptation.origin == "behavior_hypothesis")):
+        return set()
+    # Reuse the runtime compatibility mapping, including older text-only rows and
+    # disabled policies. Keep the policy-layer imports out of module initialization.
+    from app.adaptive_policy import stored_rules
+    from app.interaction_guidance import stored_guidance
+
+    scoped = item if item.enabled else replace(item, enabled=True)
+    return {preference_slot(policy) for policy in (*stored_rules(scoped), *stored_guidance(scoped))}
+
+
+def _wish_text(text: str) -> str:
+    return " ".join(text.split()).rstrip("。！？!?")
+
+
+def _overlapping_quote(wish: str, quote: str, value: str) -> bool:
+    # A short value can also occur in another statement of this same turn.
+    return bool(wish and value) and value in quote and (
+        wish in value or value in wish and (quote in wish or wish in quote)
+    )
+
+
+def _same_wish(
+    policy: AutomaticMemoryEvidence, statement: AutomaticMemoryEvidence,
+    content: str, timeline: MemoryTimeline,
+) -> bool:
+    # Reflection may label its value and cite the subject separately.
+    # Match the value *inside* both sources, not an entire turn (which can
+    # also contain unrelated facts), and never use a generated label as evidence.
+    scope = f"／{timeline.scope}" if timeline.scope else ""
+    prefix = f"{timeline.topic}（{timeline.attribute}{scope}）："
+    value = _wish_text(content.removeprefix(prefix))
+    return any(
+        origin.request_id == ref.request_id
+        and _overlapping_quote(_wish_text(origin.quote), _wish_text(ref.quote), value)
+        for origin in policy.signals for ref in statement.signals
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredWish:
+    """Transient veto for an in-flight turn, with no retained copy of the deleted text."""
+
+    turn_id: str
+    length: int
+    digest: bytes
+
+    @classmethod
+    def from_quote(cls, turn_id: str, quote: str) -> RetiredWish:
+        text = _wish_text(quote)
+        return cls(turn_id, len(text), sha256(f"{turn_id}\0{text}".encode()).digest())
+
+    def covers(self, message: str, quote: str, value: str) -> bool:
+        # Only the original, still-authorized turn can reconstruct the span.
+        # Test only windows contained in the citation or containing it.
+        message, quote, value = _wish_text(message), _wish_text(quote), _wish_text(value)
+        pos = message.find(quote)
+        if pos < 0 or not value or value not in quote:
+            return False
+        first, last = sorted((pos, pos + len(quote) - self.length))
+        for start in range(max(0, first), min(last, len(message) - self.length) + 1):
+            span = message[start:start + self.length]
+            if _overlapping_quote(span, quote, value) and self.from_quote(self.turn_id, span) == self:
+                return True
+        return False
 
 
 class PersistentMemoryStore:
@@ -154,6 +230,8 @@ class PersistentMemoryStore:
             self._connection.execute("ALTER TABLE memories ADD COLUMN timeline_json TEXT")
         if "expires_at" not in columns:
             self._connection.execute("ALTER TABLE memories ADD COLUMN expires_at TEXT")
+        if "automatic_evidence_json" not in columns:
+            self._connection.execute("ALTER TABLE memories ADD COLUMN automatic_evidence_json TEXT")
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS memory_lineage (
@@ -230,6 +308,7 @@ class PersistentMemoryStore:
 
     def active(
         self, limit: int = 500, *, include_historical: bool = False, include_behavior: bool = False,
+        include_hypotheses: bool = False,
     ) -> tuple[PersistentMemory, ...]:
         with self._lock:
             at = self.clock_now()
@@ -238,10 +317,14 @@ class PersistentMemoryStore:
                 "ORDER BY updated_at DESC, m.rowid DESC LIMIT 500",
                 {"now": at.isoformat(timespec="seconds"), "behavior": include_behavior},
             ).fetchall()
-        return tuple(
+        decoded = (
             _row_to_memory(row, timeline) for row in rows
             if (timeline := _decode_timeline(row)) is not None
             and timeline.usable_at(at, include_historical=include_historical)
+        )
+        return tuple(
+            row for row in decoded if include_hypotheses or row.automatic_evidence is None
+            or row.automatic_evidence.origin != "owner_hypothesis"
         )[:min(500, max(1, limit))]
 
     def get(self, memory_id: str) -> PersistentMemory | None:
@@ -268,13 +351,185 @@ class PersistentMemoryStore:
 
     def create_shared_decision(self, topic: str, choice: str, reason: str) -> tuple[PersistentMemory, bool]:
         topic, choice, reason = (_clean_content(value) for value in (topic, choice, reason))
-        content = f"一緒に決めたこと：{topic}。 選んだもの：{choice}。 本人が確認した理由：{reason}"
+        content = shared_decision_content(topic, choice, reason)
         return self.create(
             content, kind="episodic", facet="detail",
             timeline=MemoryTimeline(
                 horizon="episode", topic=topic, attribute=SHARED_DECISION_ATTRIBUTE, occurred_at=self.clock_now(),
             ),
         )
+
+    def save_automatic(
+        self,
+        content: str,
+        evidence: AutomaticMemoryEvidence,
+        *,
+        kind: MemoryKind,
+        facet: MemoryFacet,
+        timeline: MemoryTimeline,
+        predecessor: PersistentMemory | None = None,
+        transition: Literal["correct", "change"] | None = None,
+        adaptation: ApprovedAdaptation | None = None,
+        singleton: bool = False,
+        preference_guard: PreferenceGuard | None = None,
+    ) -> tuple[PersistentMemory, bool]:
+        """CAS and timeline updates run in the write transaction; never revive an inactive duplicate."""
+        if (predecessor is None) != (transition is None):
+            raise ValueError("自動記憶の更新には照合した版が必要です。")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            ordered = self._require_preference_guard(preference_guard)
+            now = self._now()
+            if kind == "semantic" and (
+                evidence.origin == "owner_adaptation" or evidence.origin == "owner_statement"
+            ):
+                # Reflection and adaptation can finish in either order. A
+                # second auto-copy of the same wish in the same request
+                # would remain active even after its dedicated policy is retired.
+                for item in self.list(limit=500):
+                    other = item.automatic_evidence
+                    if (
+                        not other or item.kind != "semantic"
+                        or {other.origin, evidence.origin} != {"owner_adaptation", "owner_statement"}
+                    ):
+                        continue
+                    if evidence.origin == "owner_statement":
+                        if _same_wish(other, evidence, content, timeline):
+                            raise MemoryRevisionError("この希望は接し方の設定で管理します。")
+                        continue
+                    if not _same_wish(evidence, other, item.content, item.timeline):
+                        continue
+                    if not item.enabled or item.revision != 1 or item.lineage or item.adaptation is not None:
+                        raise MemoryRevisionError("この希望は変更されています。")
+                    if predecessor is None:
+                        # Promote an untouched automatic copy in place.
+                        predecessor, transition = item, "correct"
+                        continue
+                    self._connection.execute(
+                        "UPDATE memories SET enabled=0, revision=revision+1, updated_at=? WHERE id=?",
+                        (now, item.id),
+                    )
+            if predecessor is not None:
+                current = self.get(predecessor.id)
+                if current is None or not current.enabled or (
+                    current.revision, current.content_hash
+                ) != (predecessor.revision, predecessor.content_hash):
+                    raise MemoryRevisionError("記憶が変更されています。もう一度確認してください。")
+                if current.lineage or self.behavior.contains_policy(current.id) or (
+                    current.adaptation is not None and adaptation is None
+                ):
+                    raise ValueError("この記憶は専用の管理画面で変更してください。")
+                if current.automatic_evidence and current.automatic_evidence.decision_provenance == (
+                    "local_visual_grounded"
+                ) and evidence.decision_provenance != "local_visual_grounded":
+                    raise ValueError("共有資料の記憶は元の利用範囲を維持します。")
+                if transition == "correct" or current.timeline.valid_from == timeline.valid_from:
+                    # A retraction is not evidence that the old value was ever true.
+                    # Timestamp resolution is seconds; a same-second change cannot open a distinct interval.
+                    result = self._correct_automatic(
+                        current, content, evidence, kind, facet, timeline, adaptation, ordered=ordered is not None,
+                    )
+                    if ordered:
+                        self.behavior.record_preference_order(*ordered)
+                    return result
+            normalized = _normalize(_clean_content(content))
+            duplicate = self._connection.execute(
+                f"{_SELECT_MEMORY} WHERE normalized_content = :content AND {_VALID_LINEAGE}",
+                {"content": normalized, "now": now},
+            ).fetchone()
+            if duplicate is not None:
+                existing = _row_to_memory(duplicate)
+                if transition is not None or not existing.enabled or (
+                    existing.timeline.expires_at is not None and existing.timeline.expires_at <= self.clock_now()
+                ) or not existing.timeline.usable_at(self.clock_now()):
+                    raise InactiveMemoryError("同じ内容が別の記憶にあるため、自動更新は行いませんでした。")
+                return existing, False
+            if singleton and predecessor is None and any(
+                row.timeline.topic == timeline.topic and row.timeline.attribute == timeline.attribute
+                and row.timeline.scope == timeline.scope
+                for row in self.active(limit=500, include_hypotheses=evidence.origin == "owner_hypothesis")
+            ):
+                raise MemoryRevisionError("同じ話題の現在の記憶が変わったため、上書きしませんでした。")
+            if self.count() >= self.max_items:
+                # Only retire expired automatic rows. Manual records and an owner's
+                # disabled-but-kept records remain under their control.
+                expired = self._connection.execute(
+                    f"SELECT id FROM memories m WHERE automatic_evidence_json IS NOT NULL AND expires_at <= ? "
+                    f"AND enabled = 1 AND {_ORDINARY_MEMORY} "
+                    "AND json_valid(automatic_evidence_json) "
+                    "AND json_extract(automatic_evidence_json, '$.origin') <> 'owner_correction' "
+                    "ORDER BY expires_at, id LIMIT 1", (now,),
+                ).fetchone()
+                if expired is not None:
+                    expired_memory = self.get(expired["id"])
+                    self._connection.execute("DELETE FROM memories WHERE id = ?", (expired["id"],))
+                    self.behavior.advance_owner_preferences(_owner_policy_slots(expired_memory))
+            if transition == "change" and predecessor is not None:
+                # Preserve the original valid state for an explicitly temporal query.
+                cutoff = timeline.valid_from
+                if cutoff is None:
+                    raise ValueError("状態が変わった日時が指定されていません。")
+                ended = MemoryTimeline.model_validate({
+                    **predecessor.timeline.model_dump(), "valid_until": cutoff,
+                    "expires_at": predecessor.timeline.expires_at or (
+                        cutoff + timedelta(days=365) if predecessor.automatic_evidence is not None else None
+                    ),
+                })
+                encoded_ended, ended_expiry = _encode_timeline(ended)
+                self._connection.execute(
+                    "UPDATE memories SET timeline_json = ?, expires_at = ?, revision = revision + 1, updated_at = ? "
+                    "WHERE id = ?",
+                    (encoded_ended, ended_expiry, now, predecessor.id),
+                )
+                self.behavior.advance_owner_preferences(_owner_policy_slots(predecessor))
+            record, created = self._insert_memory(
+                content, "manual", kind, facet, adaptation, timeline, ordered=ordered is not None,
+            )
+            if created:
+                self._connection.execute("UPDATE memories SET automatic_evidence_json = ? WHERE id = ?",
+                                         (evidence.model_dump_json(), record.id))
+                record = self.get(record.id) or record
+                if ordered:
+                    self.behavior.record_preference_order(*ordered)
+            return record, created
+
+    def _correct_automatic(
+        self,
+        current: PersistentMemory,
+        content: str,
+        evidence: AutomaticMemoryEvidence,
+        kind: MemoryKind,
+        facet: MemoryFacet,
+        timeline: MemoryTimeline,
+        adaptation: ApprovedAdaptation | None,
+        *,
+        ordered: bool = False,
+    ) -> tuple[PersistentMemory, bool]:
+        cleaned = _clean_content(content)
+        normalized = _normalize(cleaned)
+        if not normalized:
+            raise ValueError("長期記憶には文字または数字を含めてください。")
+        if self._connection.execute(
+            "SELECT 1 FROM memories WHERE normalized_content = ? AND id <> ?", (normalized, current.id),
+        ).fetchone() is not None:
+            raise ValueError("訂正後の内容と一致する別の記憶があります。")
+        timeline_json, expires = _encode_timeline(timeline)
+        self._connection.execute(
+            """
+            UPDATE memories SET content = ?, normalized_content = ?, kind = ?, facet = ?, updated_at = ?,
+                revision = revision + 1, adaptation_json = ?, timeline_json = ?, expires_at = ?,
+                automatic_evidence_json = ? WHERE id = ?
+            """,
+            (cleaned, normalized, kind, facet, self._now(), _encode_adaptation(adaptation, cleaned),
+             timeline_json, expires, evidence.model_dump_json(), current.id),
+        )
+        corrected = self.get(current.id)
+        if corrected is None:
+            raise MemoryRevisionError("記憶が変更されています。もう一度確認してください。")
+        self.behavior.invalidate_for_owner_policy(current.adaptation, corrected.adaptation)
+        if not ordered:
+            self.behavior.advance_owner_preferences(_owner_policy_slots(current) | _owner_policy_slots(corrected))
+        return corrected, False
 
     def insert_behavior_memory(self, content: str, adaptation: ApprovedAdaptation) -> PersistentMemory:
         """Internal insertion inside the behavior transaction after explicit approval."""
@@ -292,7 +547,12 @@ class PersistentMemoryStore:
         with self._lock:
             active = {item.id: item for item in self.active() if not item.lineage}
             records = tuple(active.get(memory_id) for memory_id in source_ids)
-        if any(row is None or row.timeline.horizon == "temporary" or row.timeline.is_dated_state for row in records):
+        if any(
+            row is None or row.timeline.horizon == "temporary" or row.timeline.is_dated_state
+            or (row.automatic_evidence is not None
+                and row.automatic_evidence.decision_provenance == "local_visual_grounded")
+            for row in records
+        ):
             raise MemoryRevisionError("統合元として利用できない記憶が含まれています。")
         return tuple(row for row in records if row is not None)
 
@@ -327,6 +587,8 @@ class PersistentMemoryStore:
         adaptation: ApprovedAdaptation | None,
         timeline: MemoryTimeline | None,
         sources: tuple[MemorySourceRef, ...] = (),
+        *,
+        ordered: bool = False,
     ) -> tuple[PersistentMemory, bool]:
         cleaned = _clean_content(content)
         normalized = _normalize(cleaned)
@@ -346,6 +608,15 @@ class PersistentMemoryStore:
             record = _row_to_memory(existing)
             if self.behavior.contains_policy(record.id):
                 raise ValueError("その内容はすでに接し方の方針に使われています。")
+            # Explicit dialogue returns a save acknowledgement in its reply.
+            # Keep the existing idempotent response for manual/decision POSTs.
+            if source == "explicit" and (
+                not record.enabled or (existing["expires_at"] is not None and existing["expires_at"] <= now)
+            ):
+                raise InactiveMemoryError(
+                    "同じ内容の記憶は利用停止中か期限切れです。今回は保存していません。"
+                    "必要なら記憶の一覧で利用状態や期限を確認してください。"
+                )
             if sources and (set(record.lineage) != set(sources) or not record.enabled):
                 raise ValueError("同じ内容の別の記憶がすでにあります。")
             return record, False
@@ -384,6 +655,10 @@ class PersistentMemoryStore:
         record = self.get(memory_id)
         if record is None:
             raise MemoryRevisionError("統合元の記憶が変更されています。もう一度確認してください。")
+        if (kind, facet) == ("semantic", "preference"):
+            self.behavior.invalidate_for_owner_policy(record.adaptation)
+            if not ordered:
+                self.behavior.advance_owner_preferences(_owner_policy_slots(record))
         return record, True
 
     def update(
@@ -397,6 +672,7 @@ class PersistentMemoryStore:
         expected_revision: int | None = None,
         adaptation: ApprovedAdaptation | None = None,
         timeline: MemoryTimeline | None = None,
+        preference_guard: PreferenceGuard | None = None,
     ) -> PersistentMemory | None:
         cleaned = _clean_content(content)
         normalized = _normalize(cleaned)
@@ -406,6 +682,7 @@ class PersistentMemoryStore:
         with self._lock, self._connection:
             # BEGIN also protects the CAS from another process using the same SQLite database.
             self._connection.execute("BEGIN IMMEDIATE")
+            ordered = self._require_preference_guard(preference_guard)
             current = self.get(memory_id)
             if current is None:
                 return None
@@ -434,23 +711,47 @@ class PersistentMemoryStore:
             encoded_timeline, expires = _encode_timeline(timeline)
             if timeline is not None and expires is not None and expires <= now:
                 raise ValueError("記憶の期限は現在より後に設定してください。")
+            drop_receipts = cleaned != current.content or (timeline is not None and timeline != current.timeline)
+            protected_marker = (
+                AutomaticMemoryEvidence(
+                    origin="owner_edit_protected", signals=(), decision_provenance="local_visual_grounded",
+                ).model_dump_json()
+                if drop_receipts and current.automatic_evidence is not None
+                and current.automatic_evidence.decision_provenance == "local_visual_grounded" else None
+            )
             self._connection.execute(
                 """
                 UPDATE memories SET content = ?, normalized_content = ?, updated_at = ?, revision = revision + 1,
                     enabled = ?, kind = ?, facet = ?, adaptation_json = ?,
-                    timeline_json = coalesce(?, timeline_json), expires_at = CASE WHEN ? THEN ? ELSE expires_at END
+                    timeline_json = coalesce(?, timeline_json), expires_at = CASE WHEN ? THEN ? ELSE expires_at END,
+                    automatic_evidence_json = CASE WHEN ? THEN ? ELSE automatic_evidence_json END
                     WHERE id = ?
                 """,
                 (
                     cleaned, normalized, now, current.enabled if enabled is None else enabled,
                     next_kind, next_facet, encoded_adaptation, encoded_timeline, timeline is not None, expires,
+                    drop_receipts, protected_marker,
                     memory_id,
                 ),
             )
-            return self.get(memory_id)
+            updated = self.get(memory_id)
+            if ordered:
+                self.behavior.record_preference_order(*ordered)
+            else:
+                self.behavior.advance_owner_preferences(_owner_policy_slots(current) | _owner_policy_slots(updated))
+            if updated is not None and (
+                (current.enabled, current.kind, current.facet, current.adaptation)
+                != (updated.enabled, updated.kind, updated.facet, updated.adaptation)
+            ):
+                self.behavior.invalidate_for_owner_policy(
+                    current.adaptation if (current.kind, current.facet) == ("semantic", "preference") else None,
+                    updated.adaptation if (updated.kind, updated.facet) == ("semantic", "preference") else None,
+                )
+            return updated
 
     def set_enabled(
         self, memory_id: str, enabled: bool, *, expected_revision: int | None = None,
+        preference_guard: PreferenceGuard | None = None,
     ) -> PersistentMemory | None:
         with self._lock:
             current = self.get(memory_id)
@@ -459,10 +760,34 @@ class PersistentMemoryStore:
             return self.update(
                 memory_id, current.content, enabled=enabled,
                 expected_revision=current.revision if expected_revision is None else expected_revision,
+                preference_guard=preference_guard,
             )
 
+    def _require_preference_guard(
+        self, guard: PreferenceGuard | None,
+    ) -> tuple[PreferenceSlot, PreferenceAdmission] | None:
+        if guard is not None and not self.behavior.preference_allows(guard):
+            raise MemoryRevisionError("接し方の方針が変更されています。最新の内容を確認してください。")
+        if guard is not None and isinstance(guard[1], PreferenceAdmission):
+            return guard[0], guard[1]
+        return None
+
+    def reaffirm_preference(
+        self, guard: tuple[PreferenceSlot, PreferenceAdmission], existing: PersistentMemory | None,
+    ) -> None:
+        """Record a validated no-op without fabricating a new version or saved-evidence receipt."""
+        with self.behavior.transaction():
+            self._require_preference_guard(guard)
+            if existing is not None:
+                current = self.get(existing.id)
+                if current is None or not current.enabled or current.revision != existing.revision:
+                    raise MemoryRevisionError("接し方の方針が変更されています。最新の内容を確認してください。")
+            elif any(guard[0] in _owner_policy_slots(row) for row in self.list(limit=500)):
+                raise MemoryRevisionError("接し方の方針が変更されています。最新の内容を確認してください。")
+            self.behavior.record_preference_order(*guard)
+
     def current_versions(
-        self, versions: dict[str, tuple[int, str]], *, include_historical: bool = False,
+        self, versions: dict[str, tuple[int, str]], *, include_historical: bool = False, content_is_hash: bool = False,
     ) -> set[str]:
         if not versions:
             return set()
@@ -477,7 +802,9 @@ class PersistentMemoryStore:
             ).fetchall()
         return {
             row["id"] for row in rows
-            if versions[row["id"]] == (row["revision"], row["content"])
+            if versions[row["id"]] == (
+                row["revision"], _content_hash(row["content"]) if content_is_hash else row["content"],
+            )
             and (timeline := _decode_timeline(row)) is not None
             and timeline.usable_at(at, include_historical=include_historical)
         }
@@ -517,11 +844,25 @@ class PersistentMemoryStore:
                 ),
             )
 
-    def delete(self, memory_id: str) -> bool:
+    def delete(self, memory_id: str, *, expected_revision: int | None = None) -> bool:
         with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             if self.behavior.contains_policy(memory_id):
                 return False  # This can only be reversed from the behavior owner's panel.
-            cursor = self._connection.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            current = self.get(memory_id)
+            if expected_revision is None:
+                cursor = self._connection.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            else:
+                cursor = self._connection.execute(
+                    "DELETE FROM memories WHERE id = ? AND revision = ?", (memory_id, expected_revision),
+                )
+                if cursor.rowcount == 0 and self._connection.execute(
+                    "SELECT 1 FROM memories WHERE id = ?", (memory_id,),
+                ).fetchone() is not None:
+                    raise MemoryRevisionError("記憶が変更されています。「再読込」で最新の内容を確認してください。")
+            if cursor.rowcount > 0 and current and (current.kind, current.facet) == ("semantic", "preference"):
+                self.behavior.invalidate_for_owner_policy(current.adaptation)
+                self.behavior.advance_owner_preferences(_owner_policy_slots(current))
         return cursor.rowcount > 0
 
     def clear(self) -> int:
@@ -630,6 +971,12 @@ def _row_to_memory(row: sqlite3.Row, timeline: MemoryTimeline | None = None) -> 
             pass
     timeline = timeline or _decode_timeline(row) or _legacy_timeline(row)
     lineage = tuple(MemorySourceRef.model_validate(item) for item in json.loads(row["lineage_json"]))
+    automatic_evidence = None
+    if raw := row["automatic_evidence_json"]:
+        try:
+            automatic_evidence = AutomaticMemoryEvidence.model_validate_json(raw)
+        except (ValidationError, TypeError, ValueError):
+            pass
     return PersistentMemory(
         id=str(row["id"]),
         content=content,
@@ -644,6 +991,7 @@ def _row_to_memory(row: sqlite3.Row, timeline: MemoryTimeline | None = None) -> 
         adaptation=adaptation,
         timeline=timeline,
         lineage=lineage,
+        automatic_evidence=automatic_evidence,
     )
 
 

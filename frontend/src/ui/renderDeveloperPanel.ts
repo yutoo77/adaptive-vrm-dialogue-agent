@@ -30,12 +30,12 @@ export function renderDeveloperPanel(container: HTMLElement, model: DeveloperPan
     ["VRM", diagnostics?.vrmVersion ?? "—"],
     ["作者", diagnostics?.authors.join(", ") || "情報なし"],
     ["状態", model.state],
-    ["Expression", model.expression],
+    ["表情", model.expression],
     ["対話", `${model.dialogueProvider} / ${model.dialogueModel}`],
-    ["人格Profile", model.characterProfile],
+    ["人格", model.characterProfile],
     ["感情継続", model.emotionalContinuity],
     ["視線", model.gazeBehavior],
-    ["会話記憶", `${model.dialogueMemoryTurns} / ${model.dialogueMemoryMaxTurns} 往復（RAM）`],
+    ["短期記憶", `${model.dialogueMemoryTurns} / ${model.dialogueMemoryMaxTurns} 往復（RAM）`],
     ["会話要約", model.dialogueSummaryAvailable ? "あり（RAM）" : "なし"],
     ["長期記憶", `${model.persistentMemoryCount} 件（端末内SQLite）`],
     ["音声", model.speechState],
@@ -57,7 +57,7 @@ export function renderDeveloperPanel(container: HTMLElement, model: DeveloperPan
   });
   container.append(table);
 
-  appendTokenList(container, "Expression一覧", diagnostics?.expressions ?? []);
+  appendTokenList(container, "表情の一覧", diagnostics?.expressions ?? []);
   appendTokenList(container, "主要ボーン", diagnostics?.bones ?? []);
 
   if (diagnostics && Object.keys(diagnostics.meta).length) {

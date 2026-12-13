@@ -25,6 +25,9 @@ class EvaluationBudgetRejected(RuntimeError):
 class EvaluationLedger:
     """An immutable USD ceiling and monotonic reservations survive retries and restarts."""
 
+    max_output_tokens = 1600
+    max_requests = 100
+
     def __init__(self, path: Path, balance_usd: Decimal) -> None:
         if not balance_usd.is_finite() or balance_usd <= 0:
             raise ValueError("A positive owner-verified credit balance is required.")
@@ -51,7 +54,8 @@ class EvaluationLedger:
             body = json.loads(raw)
             model, limit = body["model"], body["max_output_tokens"]
             invalid = (
-                not isinstance(model, str) or model not in _MODELS or type(limit) is not int or not 1 <= limit <= 1600
+                not isinstance(model, str) or model not in _MODELS or type(limit) is not int
+                or not 1 <= limit <= self.max_output_tokens
                 or body.get("service_tier", "default") != "default" or body.get("store") is not False
                 or body.get("tools") or body.get("background") or body.get("previous_response_id")
                 or body.get("conversation")
@@ -66,7 +70,7 @@ class EvaluationLedger:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             count, total = db.execute("SELECT count(*), coalesce(sum(reserved),0) FROM evaluation_attempts").fetchone()
-            if count >= 100 or total + reserved > self.cap:
+            if count >= self.max_requests or total + reserved > self.cap:
                 raise EvaluationBudgetRejected("Evaluation ledger cap reached; request not sent.")
             cursor = db.execute("INSERT INTO evaluation_attempts(model,reserved) VALUES (?,?)", (model, reserved))
             assert cursor.lastrowid is not None

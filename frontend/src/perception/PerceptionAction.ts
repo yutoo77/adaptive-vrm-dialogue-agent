@@ -20,7 +20,6 @@ type EffectOwner = Readonly<{ kind: "effect"; event: PerceptionEvent; phase: "pr
 
 export type PerceptionSnapshot = Readonly<{
   epoch: number; scene: DialoguePurpose; nowMs: number;
-  mode: "dialogue" | "experience";
   visible: boolean; focused: boolean; modalOpen: boolean; quiet: boolean;
   composing: boolean; microphoneBusy: boolean; thinking: boolean; foregroundSpeech: boolean;
   expressive: boolean; sharedActive: boolean;
@@ -32,7 +31,7 @@ export type PerceptionSnapshot = Readonly<{
 }>;
 
 type Rejection = "duplicate" | "consumed" | "wrong_epoch" | "wrong_scene" | "source_mismatch" | "source_disabled"
-  | "not_yet" | "expired" | "dialogue_mode" | "background" | "modal" | "quiet" | "composing" | "microphone"
+  | "not_yet" | "expired" | "background" | "modal" | "quiet" | "composing" | "microphone"
   | "thinking" | "speech" | "wrong_turn" | "active_owner" | "expression_off" | "weak_observation" | "motion_restraint"
   | "share_inactive" | "share_active" | "initiative_off" | "voice_off" | "social_restraint";
 
@@ -102,7 +101,6 @@ function rejection(event: PerceptionEvent, s: PerceptionSnapshot, freshness: boo
   if (!authority.allowed) return "source_disabled";
   if (s.nowMs < event.atMs) return "not_yet";
   if (freshness && s.nowMs >= event.expiresAtMs) return "expired";
-  if (s.mode !== "dialogue") return "dialogue_mode";
   if (!s.visible || !s.focused) return "background";
   if (s.modalOpen) return "modal";
   if (s.quiet) return "quiet";

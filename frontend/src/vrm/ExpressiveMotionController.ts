@@ -20,9 +20,13 @@ export interface ExpressiveMotionFrame {
   rightLowerYaw: number;
   rightLowerRoll: number;
   leftHandPitch?: number;
+  leftHandYaw?: number;
   leftHandRoll?: number;
   rightHandPitch: number;
+  rightHandYaw?: number;
   rightHandRoll: number;
+  leftCurl?: number;
+  rightCurl?: number;
   expressionGain?: number;
   cueFace?: "happy" | "relaxed" | "surprised" | null;
   cueWeight?: number;

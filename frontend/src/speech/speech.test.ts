@@ -467,6 +467,24 @@ describe("SpeechController", () => {
     expect(revoke).toHaveBeenCalledWith("blob:test");
   });
 
+  it("passes the initiative rate to synthesis but still gates playback", async () => {
+    const audio = new FakeAudio();
+    const observed = createObservedCallbacks();
+    const expected = { percent: 92, source: "approved" } as const;
+    const synthesize = vi.fn(async (_text, _signal, _voice, _transfer, adjustment) => {
+      expect(adjustment).toEqual(expected);
+      return { audio: new Blob([WAV_BYTES]), timing: null };
+    });
+    const controller = new SpeechController(createGateway({ synthesize }), observed.callbacks,
+      null, () => audio, { createObjectURL: () => "blob:initiative", revokeObjectURL: vi.fn() });
+    const authorize = vi.fn(async () => false);
+    controller.speak("今日はゆっくり話そうか？", undefined, undefined, authorize, expected);
+    await vi.waitFor(() => expect(authorize).toHaveBeenCalledOnce());
+    expect(synthesize).toHaveBeenCalledOnce();
+    expect(audio.play).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
   it("stops active playback while retaining audio for replay", async () => {
     const audio = new FakeAudio();
     const observed = createObservedCallbacks();

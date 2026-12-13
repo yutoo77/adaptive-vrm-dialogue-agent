@@ -2,7 +2,9 @@ import {
   ADAPTATION_AXES, AXIS_LABELS, LEVEL_LABELS, SCENE_LABELS, parseAdaptivePolicy, record,
   type AdaptivePolicy, type AdaptationAxis, type Level,
 } from "../dialogue/AdaptiveStage";
-import { DIALOGUE_PURPOSES, type DialoguePurpose, type DialogueResponse } from "../dialogue/types";
+import { DIALOGUE_PURPOSES, type DialoguePurpose, type DialogueResponse, type PersistentMemoryItem } from "../dialogue/types";
+import { reflectionProse } from "./reflectionProse";
+import { policyLead, policySummary, wishPresentation } from "./notebookPresentation";
 
 type Policies = Readonly<Partial<Record<DialoguePurpose, AdaptivePolicy>>>;
 interface Ticket { readonly session: string; readonly request: string }
@@ -19,17 +21,40 @@ const ID = /^[0-9a-f]{32}$/u;
 const SESSION = /^[A-Za-z0-9_-]{16,64}$/u;
 const RULE_LEVELS = Object.keys(LEVEL_LABELS);
 
+/** Only typed owner requests belong here, not generic likes or inferred memories. */
+export function ownerWishes(items: readonly PersistentMemoryItem[]) {
+  return items.filter(item => item.automatic_evidence?.origin === "owner_adaptation"
+    && item.kind === "semantic" && item.facet === "preference").map(item => ({
+    id: item.id, enabled: item.enabled !== false, content: item.content.replace(/^接し方：/u, ""),
+    ...(item.revision === undefined ? {} : { revision: item.revision }),
+  }));
+}
+
+/** A stored preference is eligible, never necessarily applied to the current turn.
+ * The manual per-turn review still opts in to guidance, not to speech rate.
+ */
+export function policyUse(memory: boolean, dialogue: boolean, manual: boolean) {
+  if (!memory) return { state: "off", label: "記憶の利用停止中" };
+  if (dialogue) return { state: "eligible", label: "場面に応じて参照" };
+  if (manual) return { state: "limited", label: "話す速さを除き参照" };
+  return { state: "off", label: "会話での利用はオフ" };
+}
+
 export class ReflectionPanel {
   private readonly events = new AbortController();
   private readonly candidates: HTMLElement;
   private readonly status: HTMLElement;
   private readonly overview: HTMLElement;
+  private readonly wishes: HTMLElement;
+  private readonly pausedWishes: HTMLElement;
+  private readonly useStatus: HTMLElement;
   private readonly toggle: HTMLInputElement;
   private pending: AbortController | null = null;
   private policyRequest: AbortController | null = null;
   private ticket: Ticket | null = null;
   private enabled = false;
   private policyOnlyEnabled = false;
+  private dialogueEnabled = false;
   private memoryAllowed = true;
   private policies: Policies = {};
   private disposed = false;
@@ -42,9 +67,13 @@ export class ReflectionPanel {
     this.candidates = root.querySelector<HTMLElement>("#reflection-candidates")!;
     this.status = root.querySelector<HTMLElement>("#reflection-status")!;
     this.overview = root.querySelector<HTMLElement>("#reflection-policy")!;
+    this.wishes = root.querySelector<HTMLElement>("#owner-preferences")!;
+    this.pausedWishes = root.querySelector<HTMLElement>("#paused-preferences")!;
+    this.useStatus = root.querySelector<HTMLElement>("#policy-use-status")!;
     this.toggle = root.querySelector<HTMLInputElement>("#reflection-enabled")!;
     this.toggle.addEventListener("change", () => {
       this.enabled = this.toggle.checked;
+      this.showUse();
       this.onEnable(this.enabled);
       if (!this.enabled) this.cancelReview();
       void this.refreshPolicies();
@@ -52,6 +81,110 @@ export class ReflectionPanel {
   }
 
   public isEnabled(): boolean { return this.enabled; }
+
+  public setOwnerPreferences(items: readonly PersistentMemoryItem[]): void {
+    const dialog = this.wishes.closest("dialog");
+    const expanded = new Map([this.wishes, this.pausedWishes].flatMap(group =>
+      [...group.querySelectorAll(".wish-actions[open]")].map(entry =>
+        [entry.getAttribute("data-revision-key"), Boolean(entry.querySelector(".policy-source[open]"))] as const)));
+    this.wishes.replaceChildren();
+    this.pausedWishes.replaceChildren();
+    for (const item of ownerWishes(items)) {
+      const actions = document.createElement("details");
+      actions.className = "policy-row policy-entry wish-actions";
+      actions.dataset["revisionKey"] = item.id + ":" + item.revision;
+      actions.open = expanded.has(actions.dataset["revisionKey"]);
+      const { when, text } = wishPresentation(item.content);
+      actions.append(policySummary(when, text, !item.enabled), policyLead(when, text, !item.enabled));
+      const group = document.createElement("div");
+      group.className = "wish-actions-body";
+      if (item.enabled) {
+        const help = document.createElement("button");
+        help.type = "button";
+        help.className = "wish-hint";
+        help.textContent = "会話で伝え直す";
+        help.addEventListener("click", () => {
+          if (!dialog?.open) return;
+          // Focus the existing composer without changing its draft or sending a message.
+          const input = dialog.closest(".app-shell")?.querySelector<HTMLTextAreaElement>("#dialogue-input");
+          dialog.addEventListener("close", () => {
+            if (!dialog.open && input && !input.disabled) input.focus();
+          }, { once: true, signal: this.events.signal });
+          dialog.close();
+        });
+        const how = document.createElement("button");
+        how.type = "button";
+        how.className = "wish-learning";
+        how.textContent = "会話で希望を変えるには";
+        how.addEventListener("click", () => {
+          const learning = dialog?.querySelector<HTMLDetailsElement>("#policy-learning");
+          if (!learning) return;
+          actions.open = false;
+          if (!learning.open) learning.querySelector("summary")?.click();
+          (learning.querySelector<HTMLInputElement>("#auto-learn-adaptation:enabled")
+            ?? learning.querySelector("summary"))?.focus();
+        });
+        group.append(help, how);
+      }
+      if (item.revision !== undefined) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.textContent = item.enabled ? "利用停止" : "利用を再開";
+        toggle.dataset["toggleWish"] = item.id;
+        toggle.dataset["revision"] = String(item.revision);
+        group.append(toggle);
+      }
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.textContent = "記憶を編集";
+      edit.setAttribute("aria-label", "記憶を編集：" + item.content);
+      edit.addEventListener("click", () => {
+        dialog?.dispatchEvent(new CustomEvent("edit-memory", { detail: item.id }));
+      });
+      group.append(edit);
+      const source = document.createElement("details");
+      source.className = "policy-source";
+      source.open = expanded.get(actions.dataset["revisionKey"]) === true;
+      const title = document.createElement("summary");
+      title.textContent = "希望を伝えたとき";
+      const full = document.createElement("p");
+      full.textContent = item.content;
+      source.append(title, full);
+      const evidence = items.find(row => row.id === item.id)?.automatic_evidence;
+      if (!evidence?.signals.length) title.textContent = "保存した内容";
+      for (const signal of evidence?.signals ?? []) {
+        if (signal.recorded_at && Number.isFinite(Date.parse(signal.recorded_at))) {
+          const date = document.createElement("time");
+          date.dateTime = signal.recorded_at;
+          date.textContent = new Date(signal.recorded_at).toLocaleDateString("ja-JP", { dateStyle: "long" });
+          source.append(date);
+        }
+        const quote = document.createElement("blockquote");
+        quote.textContent = signal.quote;
+        source.append(quote);
+      }
+      actions.append(source, group);
+      (item.enabled ? this.wishes : this.pausedWishes).append(actions);
+    }
+    this.showUse();
+  }
+
+  /** Effective dialogue options, not the mere presence of a saved policy or a manual review ticket. */
+  public setDialogueUse(memoryAllowed: boolean, enabled: boolean): void {
+    this.dialogueEnabled = enabled;
+    if (this.memoryAllowed !== memoryAllowed) {
+      this.memoryAllowed = memoryAllowed;
+      void this.refreshPolicies();
+    }
+    this.showUse();
+  }
+
+  private showUse(): void {
+    const use = policyUse(this.memoryAllowed, this.dialogueEnabled, this.enabled);
+    this.useStatus.textContent = use.state === "eligible" && this.pausedWishes.childElementCount
+      ? "有効な項目だけを場面別に参照" : use.label;
+    this.useStatus.dataset["state"] = use.state;
+  }
 
   public setPolicyOnlyEnabled(enabled: boolean): void {
     if (this.policyOnlyEnabled === enabled) return;
@@ -74,14 +207,9 @@ export class ReflectionPanel {
     } catch { return undefined; }
   }
 
-  public setMemoryAllowed(allowed: boolean): void {
-    if (this.memoryAllowed === allowed) return;
-    this.memoryAllowed = allowed;
-    void this.refreshPolicies();
-  }
-
   public async refreshPolicies(): Promise<void> {
     this.policyRequest?.abort();
+    this.policyRequest = null;
     this.policies = {};
     this.overview.replaceChildren();
     if (!this.canReadPolicies()) return;
@@ -89,26 +217,40 @@ export class ReflectionPanel {
     this.policyRequest = pending;
     try {
       const res = await fetch("/api/adaptation/policies", { signal: pending.signal });
-      if (!res.ok || this.policyRequest !== pending) return;
+      if (this.policyRequest !== pending) return;
+      if (!res.ok) throw Error("policy_unavailable");
       const payload = record(await res.json());
-      if (!payload || this.policyRequest !== pending) return;
+      if (this.policyRequest !== pending) return;
+      if (!payload) throw Error("invalid_policy");
       const policies: Partial<Record<DialoguePurpose, AdaptivePolicy>> = {};
       const list = document.createElement("ul");
       for (const scene of DIALOGUE_PURPOSES) {
         const policy = parseAdaptivePolicy(payload[scene]);
         if (!policy || policy.scene !== scene) continue;
         policies[scene] = policy;
-        const display = ADAPTATION_AXES.filter((axis) => policy.sources[axis] === "approved" || policy.sources[axis] === "conflict")
-          .map((axis) => policy.sources[axis] === "conflict" ? AXIS_LABELS[axis] + "：競合"
-            : AXIS_LABELS[axis] + "：" + LEVEL_LABELS[policy[axis]]);
+        const display = ADAPTATION_AXES.filter((axis) => {
+          const common = policies.general;
+          return (policy.sources[axis] === "approved" || policy.sources[axis] === "conflict")
+            && (scene === "general" || !common || common[axis] !== policy[axis] || common.sources[axis] !== policy.sources[axis]);
+        }).map((axis) => policy.sources[axis] === "conflict" ? AXIS_LABELS[axis] + "：希望が異なるため標準"
+          : AXIS_LABELS[axis] + "：" + LEVEL_LABELS[policy[axis]]);
         if (!display.length) continue;
         const item = document.createElement("li");
         item.textContent = SCENE_LABELS[scene] + "： " + display.join("、");
         list.append(item);
       }
       this.policies = policies;
-      if (list.childElementCount) this.overview.replaceChildren(list);
-    } catch { /* The safe fallback is the unpersonalized policy. */ }
+      if (list.childElementCount) {
+        const detail = document.createElement("details");
+        detail.className = "inner-tool-panel";
+        const title = document.createElement("summary");
+        title.textContent = "場面別のしぐさと説明量";
+        detail.append(title, list);
+        this.overview.replaceChildren(detail);
+      }
+    } catch {
+      if (this.policyRequest === pending) this.overview.textContent = "場面別の設定を読み込めませんでした。";
+    }
   }
 
   public cancelReview(): void {
@@ -184,7 +326,7 @@ export class ReflectionPanel {
     edit.readOnly = candidate.action === "retire";
     const ruleNotes = document.createElement("p");
     ruleNotes.className = "persistent-memory-note";
-    ruleNotes.textContent = candidate.rules.join(" ／ ");
+    ruleNotes.textContent = "接し方に反映すること：" + candidate.rules.join(" ／ ");
     ruleNotes.hidden = candidate.rules.length === 0;
     const target = document.createElement("select");
     target.setAttribute("aria-label", "関連する記憶の扱い");
@@ -208,7 +350,7 @@ export class ReflectionPanel {
     const actions = document.createElement("div");
     actions.className = "vision-actions";
     actions.append(approve, reject);
-    form.append(evidence, edit, ruleNotes, target, actions);
+    form.append(reflectionProse(edit), ruleNotes, evidence, target, actions);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (this.ticket !== ticket || (target.required && !target.value)) return;

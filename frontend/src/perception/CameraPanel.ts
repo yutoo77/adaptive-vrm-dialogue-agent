@@ -50,39 +50,50 @@ const LABELS = { wave: "手振り", nod: "うなずき" } as const;
 export function mountCameraPanel(container: HTMLElement, actions: CameraPanelActions): CameraPanel {
   const lifecycle = new AbortController();
   const signal = lifecycle.signal;
+  const dialog = container.closest<HTMLDialogElement>("dialog");
+  const primaryStart = dialog?.querySelector<HTMLButtonElement>("#vision-camera-start") ?? null;
   container.innerHTML = `
-    <p class="persistent-memory-note">カメラは手動で起動します。手や頭の動きは端末内で認識します。</p>
-    <video data-camera-preview aria-label="カメラのプレビュー" width="240" muted playsinline hidden></video>
-    <div class="persistent-memory-item-actions">
-      <button type="button" data-camera-start>カメラを使う</button>
-      <button type="button" data-camera-stop disabled>カメラを止める</button>
-      <button type="button" data-camera-capture disabled>この場面を共有</button>
-    </div>
-    <label class="microphone-select-row">
-      <span>手の認識モデル（任意）</span>
-      <input type="file" data-camera-model accept=".task" />
-    </label>
-    <label class="microphone-select-row">
-      <span>頭の動きの認識モデル（任意）</span>
-      <input type="file" data-camera-face-model accept=".task" />
-    </label>
-    <div class="persistent-memory-item-actions">
-      <button type="button" data-camera-simulate>手振りを試す（模擬）</button>
-      <button type="button" data-camera-simulate-nod>うなずきを試す（模擬）</button>
-    </div>
-    <p class="persistent-memory-note" data-camera-status role="status">カメラは停止中です。</p>
+    <section class="vision-camera-live" data-camera-live aria-label="カメラの状態">
+      <video data-camera-preview aria-label="カメラのプレビュー" width="240" muted playsinline hidden></video>
+      <p class="vision-note" data-camera-status role="status">カメラは停止中です。</p>
+      <div class="vision-action-row" data-camera-actions>
+        ${primaryStart ? "" : '<button class="vision-primary" type="button" data-camera-start>カメラを使う</button>'}
+        <button class="vision-secondary" type="button" data-camera-capture disabled>この場面を共有</button>
+        <button class="vision-subtle vision-remove" type="button" data-camera-stop disabled>カメラを止める</button>
+      </div>
+    </section>
+    <details class="vision-disclosure" data-camera-advanced>
+      <summary>カメラ・動きの認識</summary>
+      <div class="vision-device-fields" data-camera-device-fields>
+        <p class="vision-note">手や頭の動きは端末内で認識します。カメラなしでも模擬入力で試せます。</p>
+        <label class="vision-field">
+          <span>手の認識モデル（任意）</span><input type="file" data-camera-model accept=".task" />
+        </label>
+        <label class="vision-field">
+          <span>頭の動きの認識モデル（任意）</span><input type="file" data-camera-face-model accept=".task" />
+        </label>
+        <div class="vision-action-row">
+          <button class="vision-secondary" type="button" data-camera-simulate>手振りを試す（模擬）</button>
+          <button class="vision-secondary" type="button" data-camera-simulate-nod>うなずきを試す（模擬）</button>
+        </div>
+      </div>
+    </details>
   `;
   const video = container.querySelector<HTMLVideoElement>("[data-camera-preview]")!;
-  const startButton = container.querySelector<HTMLButtonElement>("[data-camera-start]")!;
-  const stopButton = container.querySelector<HTMLButtonElement>("[data-camera-stop]")!;
-  const captureButton = container.querySelector<HTMLButtonElement>("[data-camera-capture]")!;
+  const startButton = primaryStart ?? container.querySelector<HTMLButtonElement>("[data-camera-start]")!;
+  const live = container.querySelector<HTMLElement>("[data-camera-live]")!;
+  const liveActions = container.querySelector<HTMLElement>("[data-camera-actions]")!;
+  const liveHost = dialog?.querySelector("#vision-camera-live-host");
+  liveHost?.append(live);
+  const stopButton = live.querySelector<HTMLButtonElement>("[data-camera-stop]")!;
+  const captureButton = live.querySelector<HTMLButtonElement>("[data-camera-capture]")!;
   const simulateButton = container.querySelector<HTMLButtonElement>("[data-camera-simulate]")!;
   const simulateNodButton = container.querySelector<HTMLButtonElement>("[data-camera-simulate-nod]")!;
   const modelInputs = {
     wave: container.querySelector<HTMLInputElement>("[data-camera-model]")!,
     nod: container.querySelector<HTMLInputElement>("[data-camera-face-model]")!,
   };
-  const status = container.querySelector<HTMLParagraphElement>("[data-camera-status]")!;
+  const status = live.querySelector<HTMLParagraphElement>("[data-camera-status]")!;
   captureButton.hidden = !actions.onCapture;
   let active = false;
   let epoch = 0;
@@ -97,6 +108,7 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
   let nextKind = 0;
   let capturePending = false;
   let videoReady = false;
+  let showStatus = false;
 
   function sync(): void {
     startButton.disabled = active;
@@ -104,6 +116,8 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
     captureButton.disabled = !videoReady || capturePending;
     simulateButton.disabled = simulateNodButton.disabled = active;
     video.hidden = !stream;
+    live.hidden = Boolean(primaryStart && !showStatus);
+    liveActions.hidden = Boolean(primaryStart && !active);
     container.dataset["cameraActive"] = String(active);
   }
 
@@ -129,6 +143,7 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
   }
 
   function stop(message = "カメラは停止中です。"): void {
+    const reFocus = primaryStart && dialog?.open && document.activeElement === stopButton;
     epoch += 1;
     clearTimeout(frameTimer);
     frameTimer = undefined;
@@ -147,6 +162,7 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
     const wasActive = active;
     active = false;
     sync();
+    if (reFocus) primaryStart.focus({ preventScroll: true });
     if (wasActive) {
       actions.onActiveChange?.(false);
       actions.onStop?.();
@@ -155,8 +171,11 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
 
   async function start(): Promise<void> {
     if (active || signal.aborted) return;
+    const moveFocus = primaryStart && dialog?.open && document.activeElement === startButton;
+    showStatus = true;
     if (!navigator.mediaDevices?.getUserMedia) {
       status.textContent = "この環境ではカメラを使えません。模擬入力や画像共有を試せます。";
+      sync();
       return;
     }
     const current = ++epoch;
@@ -164,6 +183,7 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
     active = true;
     status.textContent = "カメラの許可を待っています。";
     sync();
+    if (moveFocus) stopButton.focus({ preventScroll: true });
     actions.onActiveChange?.(true);
     try {
       const opened = await navigator.mediaDevices.getUserMedia({
@@ -398,6 +418,8 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
     const event = router.simulate(kind, performance.now());
     if (!event) return;
     status.textContent = LABELS[kind] + "を模擬しました。カメラ映像は使っていません。";
+    showStatus = true;
+    sync();
     emit(event);
   }
   simulateButton.addEventListener("click", () => simulate("wave"), { signal });
@@ -412,6 +434,7 @@ export function mountCameraPanel(container: HTMLElement, actions: CameraPanelAct
     dispose: () => {
       lifecycle.abort();
       stop();
+      if (liveHost) live.remove();
       for (const kind of KINDS) modelInputs[kind].value = "";
     },
   };

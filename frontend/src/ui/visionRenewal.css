@@ -1,0 +1,285 @@
+/* The same sheet serves an attachment, a queued question and the permissions
+   for an existing observation. Keep active stream/recording stops outside the scroll. */
+#app #vision-dialog {
+  --sheet-pad: clamp(20px,2vw,28px);
+  margin: auto 0;
+  inset: 0 max(5vw,var(--edge)) 0 auto;
+  width: clamp(380px, 34vw, 468px);
+  max-width: calc(100vw - 32px);
+  max-height: min(83dvh, calc(100dvh - 44px));
+  height: fit-content;
+  background: var(--room-paper);
+  color: var(--room-ink);
+  box-shadow: 0 12px 42px #14303620, 0 1px 4px #14303614;
+  border: none;
+  border-radius: 12px;
+  font-size: 16px;
+  line-height: 1.6;
+}
+#app #vision-dialog::backdrop { background: #24322c0a; }
+#vision-dialog.vision-sheet {
+  [hidden] { display: none !important; }
+  > .settings-header {
+    display: flex;
+    align-items: center;
+    min-height: 56px;
+    padding: 8px 12px 2px var(--sheet-pad);
+    gap: 4px;
+    border: none;
+  }
+  h2 { margin: 0 auto 0 0; font-size: 17px; font-weight: 650; line-height: 1.45; }
+  .vision-body {
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    align-content: start;
+    gap: 6px;
+    min-height: 0;
+    flex: 1 1 auto;
+    padding: 5px var(--sheet-pad) 18px;
+    scroll-padding-block: 12px;
+  }
+  :is(button,summary,select,input,textarea) { font: inherit; }
+  :is(button,summary,select) { min-height: 44px; cursor: pointer; }
+  button:where(:not([data-panel-stop])) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    max-width: 100%;
+    padding: 7px 12px;
+    background: none;
+    color: var(--room-accent);
+    border: 0;
+    border-radius: 8px;
+    font-size: 15px;
+    line-height: 1.45;
+    font-weight: 550;
+  }
+  button:disabled { cursor: default; opacity: .52; }
+  :is(button,summary,select,input,textarea):focus-visible { outline: 2px solid var(--room-accent); outline-offset: 2px; }
+  .vision-close { flex: 0 0 44px; padding: 0; color: inherit; border-radius: 50%; }
+  #vision-clear { flex: none; color: #91452d; }
+  .vision-action-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .vision-primary { color: white; background: var(--room-accent); }
+  .vision-secondary { background: var(--room-wash); }
+  button.vision-subtle { padding-inline: 4px; }
+  .vision-remove { color: var(--room-danger); }
+  .vision-note {
+    display: block;
+    color: var(--room-muted);
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.65;
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+  .vision-note:empty { display: none; }
+  .vision-source-grid {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0,1fr);
+    gap: 6px;
+  }
+  .vision-source-grid button {
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    min-height: 78px;
+    padding-inline: 2px;
+    font-size: 15px;
+    color: var(--room-ink);
+  }
+  .vision-source-grid svg { width: 23px; height: 23px; color: var(--room-accent); }
+  #vision-source-note { margin: 6px 0 14px; text-wrap: balance; }
+  :is(.vision-sources:has(#vision-replace-title:not([hidden])),.vision-disclosure:not(#vision-scope),.vision-decision-review) {
+    border-block-start: 1px solid var(--room-edge);
+  }
+  summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    list-style: none;
+    color: var(--room-ink);
+    font-size: 15px;
+    gap: 12px;
+    padding: 9px 1px;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after {
+    content: "";
+    flex: 0 0 7px;
+    height: 7px;
+    margin: 0 6px 3px 0;
+    border: solid var(--room-muted);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+  }
+  details[open] > summary::after { transform: rotate(225deg); margin-block: 3px 0; }
+  :is(.vision-current,.vision-target,.vision-decision-review,.vision-device-fields,.vision-camera-live,.stagecraft-controls) {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+  :is(#vision-preview,[data-camera-preview]) {
+    display: block;
+    width: 100%;
+    max-height: min(26dvh,208px);
+    border-radius: 7px;
+    background: #eeece5;
+    object-fit: contain;
+  }
+  .vision-reference { display: grid; gap: 8px; align-items: center; }
+  .vision-identity {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--room-muted);
+    font-size: 14px;
+  }
+  #vision-open-reader { font-size: 14px; }
+  .vision-reference:has(#vision-open-reader[hidden]) .vision-identity { display: none; }
+  &:not([data-read]) .vision-reference:has(#vision-open-reader:not([hidden])) {
+    grid-template-columns: minmax(0,1fr) auto;
+    #vision-preview { grid-column: 1/-1; }
+    #vision-current-source { display: none; }
+  }
+  &[data-read] .vision-reference {
+    grid-template-columns: auto 1fr auto;
+    gap: 12px;
+    #vision-preview { width: clamp(74px, 22vw, 98px); height: 62px; }
+    .vision-identity { justify-content: flex-start; }
+    #vision-current-source { display: none; }
+    #vision-observe { margin-left: auto; font-size: 14px; }
+  }
+  &[data-pending] .vision-reference { grid-template-columns: 1fr; }
+  #vision-cancel-observe { justify-self: start; }
+  #vision-status:not([data-observation]),#vision-owner-text-memory-status { color: var(--room-ink); padding-block: 4px; }
+  #vision-scope > summary { font-size: 14px; color: var(--room-accent); }
+  #vision-scope-summary { font-size: 16px; color: var(--room-ink); }
+  #vision-scope-items { list-style: none; padding: 0; margin: 8px 0; font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
+  #vision-scope-items:empty { display: none; }
+  #vision-focus-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  #vision-focus-row span { flex: none; }
+  #vision-focus-row select { width: auto; max-width: 63%; flex-shrink: 1; }
+  &[data-read]:not([data-asking]):has(#vision-permissions[open]):has(#vision-focus-row:not([hidden])) {
+    /* Keep object choice and the observation close together. Show the full
+       labels when details (which may be long) are actually being read. */
+    .vision-body { grid-template-columns: minmax(0,1fr) minmax(0,1fr); column-gap: 8px; }
+    .vision-body > * { grid-column: 1/-1; }
+    &:has(#vision-scope:not([open])) {
+      .vision-body > #vision-scope { grid-column: 1; }
+      .vision-body > #vision-target { grid-column: 2; }
+      #vision-focus-row span { position: absolute; height: 1px; width: 1px; clip-path: inset(50%); }
+      #vision-focus-row select { width: 100%; max-width: 100%; }
+    }
+  }
+  #vision-question-use { margin: 4px 0 10px; font-size: 16px; line-height: 1.75; }
+  #vision-conversation .vision-action-row, #vision-question .vision-action-row { justify-content: flex-end; margin: 9px 0; }
+  &:not([data-asking])[data-allowed] #vision-use-note,
+  &:not([data-asking]):has(#vision-permissions[open]:not([hidden])) #vision-conversation,
+  &:has(:is(#vision-scope,#vision-permissions)[open]:not([hidden])) #vision-status[data-observation] { display: none; }
+  &[data-asking] {
+    #vision-status[data-observation] { font-size: 16px; color: var(--room-ink); }
+    .vision-sources { display: none; }
+    &[data-read] #vision-permissions { display: none; }
+  }
+  #vision-options-label { font-weight: 600; }
+  #vision-permissions:has(input:checked) > summary { color: var(--room-accent); }
+  .vision-permission:not([hidden]) + .vision-permission { border-top: 1px solid var(--room-edge); }
+  .voice-auto-stop-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 48px;
+    margin: 0;
+    padding: 9px 0;
+    cursor: pointer;
+    font-weight: 500;
+    font-size: 16px;
+    line-height: 1.65;
+  }
+  .vision-permission .voice-auto-stop-row { justify-content: space-between; }
+  .vision-permission .vision-note { margin-top: 2px; }
+  #vision-owner-text-mode { margin: 0 0 10px; color: var(--room-ink); }
+  #vision-external-observe { display: flex; margin: 8px 0 6px auto; }
+  #vision-external-observe:not(:disabled) { color: white; background: var(--room-accent); }
+  &:not([data-read]) #vision-external-row > summary { display: none; }
+  #vision-external-row > summary { font-weight: 400; }
+  .vision-field { display: grid; gap: 6px; min-width: 0; color: var(--room-muted); font-size: 14px; }
+  :is(.vision-field select,.vision-field input,.vision-field textarea,#stagecraft-preview-choice) {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 8px 10px;
+    border: 1px solid var(--room-edge);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--room-ink);
+    font-size: 16px;
+    font-weight: 400;
+  }
+  .vision-field textarea { resize: vertical; line-height: 1.7; }
+  #vision-decision-form { display: grid; gap: 12px; margin: 0; }
+  #vision-decision-form .vision-action-row { justify-content: flex-end; }
+  #vision-decision-save { order: 1; }
+  #vision-decision-toggle { justify-self: start; }
+  .vision-quote:has(blockquote[hidden]) { display: none; }
+  #vision-decision-quote {
+    margin: 0;
+    padding: 6px 12px;
+    border-left: 2px solid var(--room-edge);
+    color: var(--room-muted);
+    font-size: 15px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #vision-decision-status:not(:empty) { color: var(--room-ink); padding-block: 8px; }
+  &:has(#vision-decision-form:not([hidden])) {
+    :is(#vision-status,#vision-scope,#vision-target,.vision-sources,#vision-permissions,#vision-decision-toggle,#vision-observe) {
+      display: none;
+    }
+    .vision-decision-review { padding-top: 12px; }
+  }
+  .vision-camera-live { padding-bottom: 10px; }
+  #vision-camera-live-host:not(:has([data-camera-live]:not([hidden]))) { display: none; }
+  .vision-tools summary { color: var(--room-muted); }
+  .vision-device-fields { padding-bottom: 12px; }
+  .vision-field input[type=file] { font-size: 14px; border: 0; padding: 0; }
+  .vision-field input::file-selector-button {
+    margin-right: 10px;
+    border: none;
+    border-radius: 8px;
+    color: var(--room-accent);
+    background: var(--room-wash);
+    height: 44px;
+    padding-inline: 12px;
+    cursor: pointer;
+  }
+  #stagecraft-preview-choice { width: auto; flex: 1 1 10em; }
+  @media (hover: hover) {
+    :is(button:not(.vision-primary),summary):hover:not(:disabled) { background: var(--room-wash); }
+    .vision-primary:hover:not(:disabled) { filter: brightness(.92); }
+  }
+}
+@media (max-width: 860px) {
+  #app #vision-dialog[open] {
+    width: min(100%,520px);
+    max-width: 100%;
+    margin: 0 auto;
+    inset: auto 0 0;
+    max-height: min(76dvh,calc(100dvh - env(safe-area-inset-top)));
+    border-radius: 15px 15px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+@media (max-height: 560px) {
+  #app #vision-dialog[open] { max-height: 92dvh; }
+}
+@media (max-width: 380px) {
+  #vision-dialog.vision-sheet {
+    .vision-reference { gap: 4px; }
+    .vision-reference #vision-observe { padding-inline: 6px; font-size: 14px; }
+    #vision-focus-row select { max-width: 56%; }
+    #vision-open-reader svg { display: none; }
+  }
+}

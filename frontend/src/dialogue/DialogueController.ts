@@ -63,7 +63,9 @@ export interface DialogueGateway {
     signal?: AbortSignal,
     options?: MemoryWriteOptions,
   ) => Promise<PersistentMemoryMutationResponse>;
-  readonly deleteMemory: (memoryId: string, signal?: AbortSignal) => Promise<PersistentMemoryDeleteResponse>;
+  readonly deleteMemory: (
+    memoryId: string, signal?: AbortSignal, expectedRevision?: number,
+  ) => Promise<PersistentMemoryDeleteResponse>;
   readonly clearMemories: (signal?: AbortSignal) => Promise<PersistentMemoryClearResponse>;
 }
 
@@ -76,7 +78,7 @@ export interface SpeechOutput {
   readonly completeStreaming?: (finalText: string, performance?: PerformancePlan) => void;
   readonly toggle: () => void;
   readonly stop: () => void;
-  readonly discard?: () => void;
+  readonly discard?: (announce?: boolean) => void;
   readonly dispose: () => void;
 }
 
@@ -117,7 +119,7 @@ type SessionIdFactory = () => string;
 
 const REJECTED_BEFORE_COMMIT = new Set([
   "dialogue_provider_changed", "local_engine_offline", "local_model_missing", "local_engine_busy",
-  "local_timeout", "local_invalid_response", "local_generation_failed",
+  "local_timeout", "local_invalid_response", "local_generation_failed", "dialogue_deadline",
 ]);
 const UNCERTAIN_CONNECTION = new Set(["backend_connection_lost", "backend_unavailable", "incomplete_stream", "client_timeout"]);
 const STARTUP_RETRY_DELAY_MS = 350;
@@ -206,7 +208,9 @@ export class DialogueController {
 
   public send(
     rawMessage: string, sharedImage?: DialogueOptions["visual_context"],
-    extras?: Pick<DialogueOptions, "timed_stage_cues" | "deep_reasoning" | "proactive" | "unavailable_visual_reference">,
+    extras?: Pick<DialogueOptions, "timed_stage_cues" | "deep_reasoning" | "proactive" |
+      "unavailable_visual_reference" | "shared_learning_target" | "shared_learning_quarantined" |
+      "shared_memory_owner_text_external" | "shared_learning_focus" | "shared_learning_visual">,
   ): boolean {
     const message = rawMessage.trim();
     if (!message || message.length > 1000 || this.busy || this.disposed || this.connectionController) return false;
@@ -262,7 +266,11 @@ export class DialogueController {
   }
 
   public toggleSpeech(): void {
-    if (!this.disposed && !this.busy) this.speechOutput?.toggle();
+    if (this.disposed) return;
+    // While the model is still writing, never replay a partial reply. A stop
+    // silences just this utterance; the current text stream continues to completion.
+    if (this.busy) this.speechOutput?.stop();
+    else this.speechOutput?.toggle();
   }
 
   public setResponseStyle(style: ResponseStyle): boolean {
@@ -290,7 +298,7 @@ export class DialogueController {
     if (!content || content.length > 500 || !this.canMutateMemory()) return false;
     void this.performMemoryMutation(async (signal) => {
       const result = await this.gateway.createMemory(content, signal, options);
-      return result.created ? "長期記憶へ追加しました。" : "同じ内容がすでに保存されています。";
+      return result.created ? "記憶を追加しました。" : "同じ内容がすでに保存されています。";
     });
     return true;
   }
@@ -311,7 +319,7 @@ export class DialogueController {
     if (!isMemoryId(memoryId) || !content || content.length > 500 || !this.canMutateMemory()) return false;
     void this.performMemoryMutation(
       (signal) => this.gateway.updateMemory(memoryId, content, signal, options),
-      "長期記憶を更新しました。",
+      "記憶を更新しました。",
     );
     return true;
   }
@@ -343,10 +351,10 @@ export class DialogueController {
     return true;
   }
 
-  public deletePersistentMemory(memoryId: string): boolean {
+  public deletePersistentMemory(memoryId: string, expectedRevision?: number): boolean {
     if (!isMemoryId(memoryId) || !this.canMutateMemory()) return false;
     void this.performMemoryMutation(
-      (signal) => this.gateway.deleteMemory(memoryId, signal),
+      (signal) => this.gateway.deleteMemory(memoryId, signal, expectedRevision),
       "長期記憶を1件削除しました。",
     );
     return true;
@@ -377,6 +385,9 @@ export class DialogueController {
   }
 
   private async performSend(message: string, responseStyle: ResponseStyle, options: DialogueOptions): Promise<void> {
+    const usesLocalAdaptation = options.adaptive_context === true || options.use_persistent_memory !== false && (
+      options.auto_learn_adaptation === true || options.auto_learn_behavior === true
+    );
     const startedAt = performance.now();
     this.busy = true;
     this.speechOutput?.stop();
@@ -392,9 +403,10 @@ export class DialogueController {
     let partialReply = "";
     let firstTextObserved = false;
     let responseFinalized = false;
+    let responseInvalidated = false;
     const streamingSpeech = resolveStreamingSpeech(this.gateway, this.speechOutput);
     const reportSpeechStarted = (): void => {
-      if (this.disposed) return;
+      if (this.disposed || responseInvalidated) return;
       this.callbacks.onResponseTiming?.(
         "speech-start",
         Math.max(0, Math.round(performance.now() - startedAt)),
@@ -403,7 +415,8 @@ export class DialogueController {
     };
     streamingSpeech?.beginStreaming(reportSpeechStarted);
     const receiveTextDelta = (delta: string): void => {
-      if (!delta || this.disposed || this.cancelRequested) return;
+      if (!delta || this.disposed || this.cancelRequested || controller.signal.aborted
+        || this.requestController !== controller) return;
       partialReply += delta;
       if (!firstTextObserved) {
         firstTextObserved = true;
@@ -425,17 +438,18 @@ export class DialogueController {
             controller.signal,
             options,
             (cue) => {
-              if (!this.disposed && !this.cancelRequested) streamingSpeech?.appendStreamingCue?.(cue);
+              if (!this.disposed && !this.cancelRequested && !controller.signal.aborted
+                && this.requestController === controller) streamingSpeech?.appendStreamingCue?.(cue);
             },
             streamingSpeech?.setSpeechCadence && ((gapMs, adjustment) => {
               if (!this.disposed && !this.cancelRequested && this.requestController === controller && !controller.signal.aborted) {
-                if (adjustment && this.options.adaptive_context === true) streamingSpeech.setSpeechCadence?.(gapMs, adjustment);
+                if (adjustment && usesLocalAdaptation) streamingSpeech.setSpeechCadence?.(gapMs, adjustment);
                 else if (gapMs > 0) streamingSpeech.setSpeechCadence?.(gapMs);
               }
             }),
             (policy) => {
               if (!firstTextObserved && !this.disposed && !this.cancelRequested && !controller.signal.aborted
-                && this.requestController === controller && this.options.adaptive_context === true) {
+                && this.requestController === controller && usesLocalAdaptation) {
                 this.callbacks.onTurnStagePolicy?.(policy);
               }
             },
@@ -471,6 +485,11 @@ export class DialogueController {
           this.callbacks.onError(`長期記憶は保存されましたが、一覧を更新できませんでした。${this.getPublicError(error)}`);
         }
       }
+      if (response.learning_notice) {
+        this.callbacks.onMemoryNotice?.(response.learning_notice);
+        // A missing refresh never makes a successful turn appear unsent.
+        void this.loadPersistentMemories(controller.signal).catch(() => undefined);
+      }
       if (this.cancelRequested && await this.finishCancellation()) return;
       this.callbacks.onContinuityChange?.(response.continuity);
       this.callbacks.onTurnCommitted?.(response, message);
@@ -490,11 +509,20 @@ export class DialogueController {
       }
     } catch (error: unknown) {
       if (this.disposed) return;
+      responseInvalidated = !responseFinalized;
+      if (!responseFinalized && error instanceof DialogueApiError && error.code === "dialogue_cancelled") {
+        // A server terminal explicitly says this turn did not commit. It also
+        // settles a concurrent manual stop whose acknowledgement may be late.
+        this.resetAfterCancellation();
+        if (!this.cancelRequested) this.callbacks.onRejectedDraft?.(message);
+        this.callbacks.onCancelled?.();
+        return;
+      }
       if (this.cancelRequested) {
         const cancelled = await this.finishCancellation();
         if (cancelled) return;
       }
-      streamingSpeech?.discard();
+      streamingSpeech?.discard(true);
       this.callbacks.onDiscardPartialAssistantMessage?.();
       let messageForUser = this.getPublicError(error);
       if (!responseFinalized && error instanceof DialogueApiError && error.code && UNCERTAIN_CONNECTION.has(error.code)) {
@@ -550,7 +578,7 @@ export class DialogueController {
 
   private resetAfterCancellation(): void {
     if (this.speechOutput?.discard) {
-      this.speechOutput.discard();
+      this.speechOutput.discard(true);
     } else {
       this.speechOutput?.stop();
     }
@@ -655,7 +683,7 @@ interface StreamingSpeechOutput {
   readonly appendStreamingCue?: (cue: SpeechStageCue) => void;
   readonly setSpeechCadence?: (gapMs: number, adjustment?: SpeechRateAdjustment) => void;
   readonly completeStreaming: (finalText: string, performance?: PerformancePlan) => void;
-  readonly discard: () => void;
+  readonly discard: (announce?: boolean) => void;
 }
 
 function resolveStreamingSpeech(
@@ -677,7 +705,7 @@ function resolveStreamingSpeech(
     appendStreamingCue: (cue) => speechOutput.appendStreamingCue?.(cue),
     ...(speechOutput.setSpeechCadence && { setSpeechCadence: (...args) => speechOutput.setSpeechCadence?.(...args) }),
     completeStreaming: (finalText, performance) => speechOutput.completeStreaming?.(finalText, performance),
-    discard: () => speechOutput.discard?.(),
+    discard: (announce) => speechOutput.discard?.(announce),
   };
 }
 

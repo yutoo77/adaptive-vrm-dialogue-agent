@@ -32,9 +32,10 @@ export class IdleMotionController {
     this.scheduleNextBlink();
   }
 
-  public update(delta: number, preset: MotionPreset): IdleMotionFrame {
+  public update(delta: number, preset: MotionPreset, blinkDelta = delta): IdleMotionFrame {
     const dt = Math.max(0, delta);
-    this.realSeconds += dt;
+    // Cap physics separately: a slow renderer shouldn't stretch a blink.
+    this.realSeconds += Math.max(0, blinkDelta);
     const motionFactor = (this.reducedMotion ? 0.18 : 1) * this.continuityScale;
     const blinkWeight = this.updateBlink(preset.blink);
     const body = this.body ??= {

@@ -1,0 +1,42 @@
+/* The provider used for ordinary replies can differ from these five uses. */
+#app #settings-dialog.settings-renewal[open] #settings-privacy .purpose-destination {
+  border-top: 1px solid var(--paper-rule);
+  margin: 6px 0 0;
+  padding-top: 15px;
+  color: var(--room-ink);
+  font-size: 16px; font-weight: 600; line-height: 1.6;
+}
+#app #settings-dialog.settings-renewal[open] #settings-privacy .transfers > section:nth-child(1 of section:not([hidden])) {
+  border-top: 0; padding-top: 0;
+}
+
+#app #settings-dialog.settings-renewal[open] .permission-leaf[data-unresolved] {
+  .grant-decision {
+    padding-bottom: 15px;
+    margin: 0 0 14px;
+    border-bottom: 1px solid var(--paper-rule);
+    .paper-note {
+      font-size: 16px;
+      line-height: 1.8;
+      margin: 0 0 12px;
+      white-space: pre-line;
+      text-wrap: balance;
+      width: fit-content;
+      color: var(--room-ink);
+    }
+  }
+  .grant-decision [data-recovery] {
+    min-height: 46px;
+    padding: 8px 16px;
+    margin: 0;
+    border: 0;
+    border-radius: 8px;
+    background: var(--room-accent);
+    color: white;
+    font-size: 15px;
+    font-weight: 600;
+    &:focus-visible { outline: 2px solid var(--room-focus); outline-offset: 3px; }
+    &:disabled { opacity: .72; }
+  }
+  .grant-info p { color: var(--paper-soft); }
+}

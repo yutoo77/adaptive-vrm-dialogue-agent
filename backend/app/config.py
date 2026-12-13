@@ -12,6 +12,9 @@ from app.character_profile import DEFAULT_CHARACTER_PROFILE
 ProviderName = Literal["mock", "ollama", "openai"]
 LOCAL_DIALOGUE_MODELS = frozenset({"qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"})
 TranscriptionDevice = Literal["cpu", "cuda"]
+PROACTIVE_DAILY_CALLS = (64, 1, 256)
+PROACTIVE_DAILY_USD = (4.0, 0.05, 20.0)
+PROACTIVE_MIN_INTERVAL_SECONDS = (90, 30, 900)
 
 
 class ConfigurationError(ValueError):
@@ -27,6 +30,14 @@ def _read_number(name: str, default: str, minimum: float, maximum: float) -> flo
     if not minimum <= value <= maximum:
         raise ConfigurationError(f"{name} must be between {minimum} and {maximum}.")
     return value
+
+
+def _read_integer(name: str, bounds: tuple[int, int, int]) -> int:
+    default, minimum, maximum = bounds
+    value = _read_number(name, str(default), minimum, maximum)
+    if not value.is_integer():
+        raise ConfigurationError(f"{name} must be a whole number.")
+    return int(value)
 
 
 def _read_transcription_model_dir() -> str | None:
@@ -123,6 +134,9 @@ class Settings:
     openai_deep_daily_usd: float = 1.00
     experience_consolidation_model: str | None = None
     proactive_openai_model: str | None = None
+    proactive_daily_calls: int = PROACTIVE_DAILY_CALLS[0]
+    proactive_daily_usd: float = PROACTIVE_DAILY_USD[0]
+    proactive_min_interval_seconds: int = PROACTIVE_MIN_INTERVAL_SECONDS[0]
     memory_embedding_model: str | None = None
     memory_embedding_dimensions: int = 768
     memory_embedding_base_url: str = "http://127.0.0.1:11434"
@@ -137,9 +151,15 @@ class Settings:
     reflection_timeout_seconds: float = 24.0
     experience_reflection_model: str | None = None
     experience_reflection_effort: Literal["none", "low", "medium", "high"] | None = None
-    experience_reflection_timeout_seconds: float = 45.0
-    experience_reflection_daily_calls: int = 6
-    experience_reflection_daily_usd: float = 0.30
+    experience_reflection_rebuild_model: str | None = None
+    experience_reflection_rebuild_effort: Literal["none", "low", "medium", "high"] | None = None
+    experience_reflection_verify_model: str | None = None
+    experience_reflection_verify_effort: Literal["none", "low", "medium", "high"] | None = None
+    experience_reflection_timeout_seconds: float = 75.0
+    experience_reflection_daily_calls: int = 96
+    experience_reflection_daily_usd: float = 15.0
+    experience_reflection_min_interval_seconds: float = 4.0
+    semantic_memory_cooldown_seconds: float = 12.0
     voicevox_base_url: str = "http://127.0.0.1:50021"
     voicevox_speaker_id: int = DEFAULT_CHARACTER_PROFILE.voice.speaker_id
     voicevox_timeout_seconds: float = 30.0
@@ -152,6 +172,15 @@ class Settings:
     @property
     def api_key_configured(self) -> bool:
         return bool(self.openai_api_key)
+
+    @property
+    def ollama_dialogue_limit(self) -> float:
+        """Absolute local provider deadline, including model availability/load."""
+        local_timeout = self.ollama_dialogue_timeout_seconds
+        return (
+            max(6.0, min(self.request_timeout_seconds, 28.0))
+            if local_timeout is None else max(6.0, min(local_timeout, 60.0))
+        )
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -242,6 +271,13 @@ class Settings:
             openai_deep_daily_usd=_read_number("OPENAI_DEEP_DAILY_USD", "1.0", 0.05, 20),
             experience_consolidation_model=consolidation_model,
             proactive_openai_model=proactive_model,
+            proactive_daily_calls=_read_integer("PROACTIVE_DAILY_CALLS", PROACTIVE_DAILY_CALLS),
+            proactive_daily_usd=_read_number(
+                "PROACTIVE_DAILY_USD", str(PROACTIVE_DAILY_USD[0]), *PROACTIVE_DAILY_USD[1:],
+            ),
+            proactive_min_interval_seconds=_read_integer(
+                "PROACTIVE_MIN_INTERVAL_SECONDS", PROACTIVE_MIN_INTERVAL_SECONDS,
+            ),
             memory_embedding_model=os.getenv("MEMORY_EMBEDDING_MODEL", "").strip() or None,
             memory_embedding_dimensions=int(_read_number("MEMORY_EMBEDDING_DIMENSIONS", "768", 1, 4096)),
             memory_embedding_base_url=_read_local_http_url(
@@ -258,9 +294,17 @@ class Settings:
             reflection_timeout_seconds=_read_number("REFLECTION_TIMEOUT_SECONDS", "24", 2, 60),
             experience_reflection_model=os.getenv("EXPERIENCE_REFLECTION_MODEL", "").strip() or None,
             experience_reflection_effort=effort("EXPERIENCE_REFLECTION_EFFORT"),
-            experience_reflection_timeout_seconds=_read_number("EXPERIENCE_REFLECTION_TIMEOUT_SECONDS", "45", 2, 120),
-            experience_reflection_daily_calls=int(_read_number("EXPERIENCE_REFLECTION_DAILY_CALLS", "6", 1, 20)),
-            experience_reflection_daily_usd=_read_number("EXPERIENCE_REFLECTION_DAILY_USD", "0.30", 0.01, 2),
+            experience_reflection_rebuild_model=os.getenv("EXPERIENCE_REFLECTION_REBUILD_MODEL", "").strip() or None,
+            experience_reflection_rebuild_effort=effort("EXPERIENCE_REFLECTION_REBUILD_EFFORT"),
+            experience_reflection_verify_model=os.getenv("EXPERIENCE_REFLECTION_VERIFY_MODEL", "").strip() or None,
+            experience_reflection_verify_effort=effort("EXPERIENCE_REFLECTION_VERIFY_EFFORT"),
+            experience_reflection_timeout_seconds=_read_number("EXPERIENCE_REFLECTION_TIMEOUT_SECONDS", "75", 2, 120),
+            experience_reflection_daily_calls=int(_read_number("EXPERIENCE_REFLECTION_DAILY_CALLS", "96", 1, 300)),
+            experience_reflection_daily_usd=_read_number("EXPERIENCE_REFLECTION_DAILY_USD", "15", 0.01, 50),
+            experience_reflection_min_interval_seconds=_read_number(
+                "EXPERIENCE_REFLECTION_MIN_INTERVAL_SECONDS", "4", 0, 60,
+            ),
+            semantic_memory_cooldown_seconds=_read_number("SEMANTIC_MEMORY_COOLDOWN_SECONDS", "12", 0, 120),
             voicevox_base_url=voicevox_base_url,
             voicevox_speaker_id=voicevox_speaker_id,
             voicevox_timeout_seconds=voicevox_timeout,

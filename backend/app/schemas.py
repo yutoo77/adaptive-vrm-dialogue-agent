@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
+from app.automatic_evidence import AutomaticMemoryEvidence
 from app.character_profile import CharacterProfile
 from app.config import ProviderName
 from app.continuity import EmotionalContinuity
 from app.conversation import DialoguePurpose
+from app.dialogue_deadlines import DialogueTiming
 from app.interaction import ResponseStyle
+from app.learning_consent import LearningConsentRevision
 from app.living_policy import ProactiveDecision, ProactiveOptions
 from app.longitudinal_memory import MemorySourceRef, MemoryTimeline
 from app.model_usage import ModelRun
@@ -17,6 +20,7 @@ from app.persistent_memory import MemoryFacet, MemoryKind
 from app.scene_direction import StageDirection
 from app.speech import SpeechRateAdjustment
 from app.vision import TurnVisualContext
+from app.visual_decision_learning import LocalSharedVisual
 from app.voice_settings import VoiceSettings
 
 
@@ -29,6 +33,18 @@ class DialogueRequest(BaseModel):
     use_persistent_memory: bool = True
     suggest_memory: bool = False
     adaptive_context: bool = False
+    auto_learn_memory: StrictBool = False
+    auto_memory_external: StrictBool = False
+    memory_consent_revision: LearningConsentRevision | None = None
+    auto_learn_adaptation: StrictBool = False
+    auto_learn_behavior: StrictBool = False
+    auto_adaptation_external: StrictBool = False
+    adaptation_consent_revision: LearningConsentRevision | None = None
+    shared_learning_target: str | None = Field(default=None, pattern=r"^[a-f0-9-]{36}$")
+    shared_learning_focus: Literal["left", "center", "right"] | None = None
+    shared_learning_visual: LocalSharedVisual | None = None
+    shared_memory_owner_text_external: StrictBool = False
+    shared_learning_quarantined: StrictBool = False
     learning_tools: bool = False
     visual_context: TurnVisualContext | None = None
     unavailable_visual_reference: bool = False
@@ -40,6 +56,17 @@ class DialogueRequest(BaseModel):
     speech_rate_adaptation: bool = False
     deep_reasoning: bool = False
     proactive: ProactiveOptions = Field(default_factory=ProactiveOptions)
+
+    @model_validator(mode="after")
+    def validate_shared_owner_text_scope(self) -> DialogueRequest:
+        if self.shared_learning_target is None and (
+            self.shared_memory_owner_text_external or self.shared_learning_focus is not None
+            or self.shared_learning_visual is not None
+        ):
+            raise ValueError("Shared owner-text consent and local focus require a current shared learning target.")
+        if self.shared_learning_visual is not None and self.shared_memory_owner_text_external:
+            raise ValueError("Local visual learning does not share the owner-text external scope.")
+        return self
 
 
 class SpeechRequest(BaseModel):
@@ -73,6 +100,7 @@ class DialogueResponse(BaseModel):
     session_summary_available: bool
     relevant_memory_count: int
     saved_memory: PersistentMemoryItem | None = None
+    learning_notice: str | None = None
     memory_candidate: MemoryCandidateItem | None = None
     ai_context: AIContextDiagnostics | None = None
     stage_direction: StageDirection | None = None
@@ -161,6 +189,10 @@ class HealthResponse(BaseModel):
     character: CharacterProfile
     deep_model_configured: bool | None = None
     proactive_model_configured: bool | None = None
+    semantic_memory_configured: bool | None = None
+    semantic_adaptation_configured: bool | None = None
+    visual_decision_learning_configured: bool | None = None
+    dialogue_timing: DialogueTiming | None = None
 
 
 class PersistentMemoryItem(BaseModel):
@@ -176,6 +208,7 @@ class PersistentMemoryItem(BaseModel):
     revision: int = 1
     timeline: MemoryTimeline = Field(default_factory=MemoryTimeline)
     lineage: tuple[MemorySourceRef, ...] = ()
+    automatic_evidence: AutomaticMemoryEvidence | None = None
 
 
 class PersistentMemoryListResponse(BaseModel):

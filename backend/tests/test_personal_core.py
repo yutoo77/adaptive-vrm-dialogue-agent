@@ -1,6 +1,7 @@
 import asyncio
 import json
 from hashlib import sha256
+from uuid import uuid4
 
 import httpx
 from fastapi.testclient import TestClient
@@ -112,6 +113,10 @@ def test_shared_memory_has_one_authority_and_revision_checked_desktop_mutations(
         assert client.patch(path, headers=DESK_HEADER, json=edit).status_code == 428
         updated = client.patch(path, headers=DESK_HEADER, json={**edit, "expected_revision": 1}).json()["item"]
         assert client.patch(path, headers=DESK_HEADER, json={**edit, "expected_revision": 1}).status_code == 409
+        forbidden_delete = client.delete(path, headers=DESK_HEADER, params={"expected_revision": updated["revision"]})
+        stale_delete = client.delete(path, headers=WEB_HEADER, params={"expected_revision": item["revision"]})
+        assert forbidden_delete.status_code == 403
+        assert stale_delete.status_code == 409
         assert client.get("/api/memories", headers=WEB_HEADER).json()["items"][0] == updated
 
 
@@ -183,7 +188,69 @@ def test_desktop_final_pacing_requires_opt_in_and_stays_separate_from_web_wire()
         assert web.json()["speech_guidance"] is None
 
 
-def test_concurrent_revocation_drops_final_speech_guidance_and_desktop_cancel_drops_turn():
+def test_learned_speech_rate_keeps_scope_override_and_withdrawal_across_clients():
+    app = create_app(Settings(provider="mock", memory_db_path=":memory:"), core_credentials=CoreCredentials(WEB, DESK))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 2345)) as client:
+        desk_headers = desktop_headers(client)
+        consultation = "相談：展示の準備について困っています。"
+
+        def behavior(session, action, target_id=None):
+            response = client.post(f"/api/dialogue/sessions/{session}/behavior-reflection", headers=WEB_HEADER,
+                                   json={"action": action, **({"target_id": target_id} if target_id else {})})
+            assert response.is_success, response.text
+            return response.json()
+
+        def pacing_on_both(message, speed=None, source=None):
+            expected = {"gap_ms": 0, "speed_percent": speed, "speed_source": source} if speed else None
+            for prefix, headers in (("", WEB_HEADER), ("desk-", desk_headers)):
+                response = client.post("/api/dialogue/stream", headers=headers,
+                                       json={**TURN, "session_id": prefix + uuid4().hex, "message": message})
+                assert response.is_success, response.text
+                events = [json.loads(line) for line in response.text.splitlines()]
+                assert events[-1]["type"] == "complete"
+                final = events[-1]["response"]
+                assert final["memory_turns"] == 1
+                assert [event for event in events if event["type"] == "turn_pacing"] == (
+                    [{"type": "turn_pacing", **expected}] if expected else []
+                )
+                assert final.get("speech_guidance") == (expected if prefix else None)
+
+        evidence = []
+        for message in (consultation, "相談：読書会の準備を手伝ってほしい。"):
+            session = uuid4().hex
+            behavior(session, "enable")
+            recorded_turn = {**TURN, "session_id": session, "experience_reflection": True}
+            initial = client.post("/api/dialogue", headers=WEB_HEADER, json={**recorded_turn, "message": message})
+            assert initial.is_success, initial.text
+            # Synthetic client receipts exercise the approval flow without claiming acoustic delivery.
+            request_id = initial.json()["request_id"]
+            receipt_path = f"/api/dialogue/sessions/{session}/experience-reflection/{request_id}/presentation"
+            for receipt in ({"displayed": True, "speech": "started", "segment": 0, "rate_percent": 96},
+                            {"speech": "completed", "segment": 0}):
+                assert client.post(receipt_path, headers=WEB_HEADER, json=receipt).status_code == 204
+            feedback = client.post("/api/dialogue", headers=WEB_HEADER, json={
+                **recorded_turn, "message": "さっきの話速は遅すぎて、話の流れを追いにくかった。",
+            })
+            assert feedback.is_success, feedback.text
+            observation, = client.get(f"/api/dialogue/sessions/{session}/behavior-reflection",
+                                      headers=WEB_HEADER).json()["observations"]
+            evidence.append(observation["id"])
+            behavior(session, "save_evidence", observation["id"])
+
+        proposal, = [item for item in behavior(session, "reflect")["hypotheses"] if item["status"] == "pending"]
+        assert len(proposal["support"]) == 2
+        pacing_on_both(consultation)  # A proposal alone does not affect either interface.
+        approved, = behavior(session, "approve", proposal["id"])["policies"]
+        assert approved["enabled"] is True
+        pacing_on_both(consultation, 108, "approved")
+        pacing_on_both("雑談：花の写真について話しましょう。")
+        pacing_on_both("相談：今回はゆっくり話して。", 92, "current")
+        withdrawn, = behavior(session, "delete_evidence", evidence[0])["policies"]
+        assert withdrawn["id"] == approved["id"] and withdrawn["enabled"] is False
+        pacing_on_both(consultation)
+
+
+def test_concurrent_revocation_and_desktop_stop_never_commit_or_deliver_stale_speech_guidance():
     async def check():
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -204,9 +271,12 @@ def test_concurrent_revocation_drops_final_speech_guidance_and_desktop_cancel_dr
             disabled = await client.patch("/api/memories/" + row.id, headers=WEB_HEADER,
                                           json={"enabled": False, "content": row.content})
             assert disabled.is_success
-            release.set()
-            final = json.loads((await pending).text.splitlines()[-1])["response"]
-            assert final["speech_guidance"] is None and final["memory_turns"] == 1
+            # The old client still understands the same terminal event. With no
+            # completed reply or pacing, there is also nothing it can play late.
+            revoked = await asyncio.wait_for(asyncio.shield(pending), 3)
+            frames = [json.loads(line) for line in revoked.text.splitlines()]
+            assert frames[-1]["error"]["code"] == "dialogue_cancelled"
+            assert not any(frame["type"] in {"turn_pacing", "complete"} for frame in frames)
 
             entered.clear()
             release.clear()
@@ -218,7 +288,12 @@ def test_concurrent_revocation_drops_final_speech_guidance_and_desktop_cancel_dr
             assert cancel.json()["cancelled"] is True
             frames = [json.loads(line) for line in (await pending).text.splitlines()]
             assert frames[-1]["error"]["code"] == "dialogue_cancelled"
-            assert (await client.delete(session, headers=DESK_HEADER)).json()["cleared_turns"] == 1
+            assert (await client.delete(session, headers=DESK_HEADER)).json()["cleared_turns"] == 0
+            release.set()
+            fresh = await client.post("/api/dialogue/stream", headers=DESK_HEADER, json=TURN)
+            frames = [json.loads(line) for line in fresh.text.splitlines()]
+            assert frames[-1]["response"]["speech_guidance"] is None
+            assert frames[-1]["response"]["memory_turns"] == 1
 
     asyncio.run(check())
 

@@ -1,5 +1,8 @@
 import asyncio
 from collections.abc import AsyncIterator
+from itertools import count
+
+import pytest
 
 from app.conversation import DialogueContext
 from app.interaction import ResponseStyle
@@ -35,7 +38,6 @@ class FakeStreamingEvaluationProvider:
         if message == CANCELLATION_MESSAGE:
             await asyncio.Event().wait()
         yield ProviderTextDelta("青い傘は")
-        await asyncio.sleep(0.001)
         yield ProviderTextDelta("見える場所へ置きます。")
         yield ProviderStreamCompleted(
             ProviderReply(
@@ -52,7 +54,11 @@ class FakeStreamingEvaluationProvider:
         )
 
 
-def test_real_openai_streaming_evaluation_contract_with_fake_provider() -> None:
+def test_real_openai_streaming_evaluation_contract_with_fake_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise the harness's timing arithmetic without assuming sub-millisecond
+    # scheduling/resolution on the host. This is a contract test, not a benchmark.
+    ticks = count()
+    monkeypatch.setattr("scripts.evaluate_openai_streaming.perf_counter", lambda: next(ticks) / 100)
     result = asyncio.run(evaluate(FakeStreamingEvaluationProvider(), cancellation_delay_ms=20))
 
     assert result["evaluation"]["request_limit"] == 2

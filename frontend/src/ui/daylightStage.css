@@ -1,0 +1,58 @@
+/* The same cover crop supplies both the distant room and the near lip of the
+   desk. Repainting that strip above the transparent live WebGL canvas avoids
+   a second texture, a cutout character, or a mask fixed to screen pixels. */
+#dialogue-workspace {
+  --scene-image: url("../assets/day-room.jpg");
+  --scene-image-size: cover;
+  --scene-image-position: center bottom;
+  border: 0;
+  border-radius: 0;
+  background: #d7e1e2;
+}
+
+#dialogue-workspace > .viewer-card,
+#dialogue-workspace .stage-surface {
+  background: #d7e1e2;
+}
+
+#dialogue-workspace .character-viewport {
+  container-type: size;
+}
+
+#dialogue-workspace .stage-world,
+#dialogue-workspace .character-viewport::after {
+  background-image: var(--scene-image);
+  background-position: var(--scene-image-position);
+  background-repeat: no-repeat;
+  background-size: var(--scene-image-size);
+}
+
+#dialogue-workspace .stage-moon {
+  display: none;
+}
+
+#dialogue-workspace .character-viewport:has(#empty-guide:not([hidden])) .character-canvas {
+  opacity: 0;
+}
+
+#dialogue-workspace .character-viewport::after {
+  /* 1586 × 992 artwork. At its centre the real desk starts at y ≈ 88%.
+     A wider viewport scales cover by width; a taller one scales by height. */
+  --table-depth: max(12cqh, 7.505cqw);
+  position: absolute;
+  z-index: 5;
+  inset: 0;
+  pointer-events: none;
+  content: "";
+  clip-path: polygon(0 calc(100% - var(--table-depth) * .89),
+    22% calc(100% - var(--table-depth) * .98),
+    50% calc(100% - var(--table-depth)),
+    76% calc(100% - var(--table-depth) * .96),
+    100% calc(100% - var(--table-depth) * .88), 100% 100%, 0 100%);
+}
+
+@media (max-width: 730px) {
+  #dialogue-workspace {
+    --scene-image-position: 7% bottom;
+  }
+}

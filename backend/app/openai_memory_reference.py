@@ -18,10 +18,10 @@ from app.config import Settings
 from app.conversation import ConversationMessage
 from app.living_policy import MemoryQuery, is_memory_reference
 from app.memory_relevance import wants_multiple
-from app.memory_retrieval import MemoryRetriever, RetrievalResult
+from app.memory_retrieval import EpisodePermission, MemoryRetriever, RetrievalResult
 from app.model_usage import ModelRun, estimated_cost
 from app.personal_openai import build_personal_openai
-from app.shared_decision_recall import decision_reference_text, prior_decision_request
+from app.shared_decision_recall import VisualEpisodeRecall, decision_reference_text, prior_decision_request
 
 REFERENCE_DEADLINE_SECONDS = 5.0
 _REFERENCE_MODEL = "gpt-6.2-sol"
@@ -160,18 +160,25 @@ def _merge_results(results: tuple[RetrievalResult, ...], query_mode: str, visibl
 async def retrieve_for_turn(
     retriever: MemoryRetriever, message: str, query: MemoryQuery, candidates: tuple[str, ...], *,
     labels: tuple[str, ...], visible_count: int, planner: MemoryReferencePlanner | None, allow_history: bool = True,
+    episode_permission: EpisodePermission = "none",
+    visual_episode_recall: VisualEpisodeRecall = "local",
 ) -> TurnRecall:
     """Plan one read-only recovery around quoted user evidence, never around model-authored facts."""
 
     async def local(plan: MemoryQuery, anchors: tuple[str, ...]) -> RetrievalResult:
         if not anchors:
-            return await retriever.retrieve(message, plan=plan)
+            return await retriever.retrieve(message, plan=plan, episode_permission=episode_permission,
+                                            visual_episode_recall=visual_episode_recall)
         results = []
         for anchor in anchors:
             anchored_plan = replace(
                 plan, text=f"{plan.text[:840]}\n会話中の対象: {anchor}", required_topics=(anchor,),
             )
-            result = await retriever.retrieve(message, plan=anchored_plan, strategy="lexical")
+            result = await retriever.retrieve(
+                message, plan=anchored_plan, strategy="lexical",
+                episode_permission=episode_permission if len(anchors) == 1 else "none",
+                visual_episode_recall=visual_episode_recall,
+            )
             results.append(result)
         if len(results) == 1:
             return results[0]
@@ -198,7 +205,9 @@ async def retrieve_for_turn(
 
     if query.mode != "no_retrieval" and prior_decision_request(message):
         decision_topics = _topic_matches(decision_reference_text(message), labels, minimum=2)
-        if (decision := retriever.retrieve_shared_decision(message, query, decision_topics)) is not None:
+        if (decision := retriever.retrieve_shared_decision(
+            message, query, decision_topics, visual_episode_recall=visual_episode_recall,
+        )) is not None:
             return TurnRecall(decision)
     if query.mode == "no_retrieval" and (not allow_history or not is_memory_reference(message)):
         return TurnRecall(RetrievalResult(query_mode=query.mode))
@@ -213,7 +222,8 @@ async def retrieve_for_turn(
         # They must share one evidence contract through the second revalidation at dispatch.
         if 1 < len(direct) <= 3:
             joint_plan = replace(query, mode="literal", required_topics=direct)
-            joint = await retriever.retrieve(message, strategy="lexical", plan=joint_plan, fields_only=True)
+            joint = await retriever.retrieve(message, strategy="lexical", plan=joint_plan, fields_only=True,
+                                             visual_episode_recall=visual_episode_recall)
             if joint.fields is not None:
                 return TurnRecall(joint)
         if len(direct) > 2 or (len(direct) > 1 and not multi):
@@ -240,7 +250,11 @@ async def retrieve_for_turn(
         return TurnRecall(await local(local_query, historical), history_bound=True)
     if not historical and query.mode == "recent_referent":
         # Retain the old local fallback for untagged notes when its evidence is strong.
-        initial = await retriever.retrieve(message, plan=query, strategy="hybrid" if planner is None else "lexical")
+        initial = await retriever.retrieve(
+            message, plan=query, strategy="hybrid" if planner is None else "lexical",
+            episode_permission=episode_permission,
+            visual_episode_recall=visual_episode_recall,
+        )
         if initial.hits and not weak_lexical_reference(initial):
             return TurnRecall(initial, history_bound=True)
 

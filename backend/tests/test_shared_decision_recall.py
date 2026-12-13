@@ -28,6 +28,7 @@ from app.vision import ObservedObject, TurnVisualContext, VisualObservation
         "昨日選んだのと、いま見せてるのを比べて",
         "昨日の照明を選んだ理由は？",
         "前回一緒に選んだのと、今のどっち？",
+        "前に一緒に考えた展示では、何色の札を選んで、どうしてそうしたんだっけ？",
     ],
 )
 def test_requests_a_past_decision_instead_of_only_the_current_visual(message: str) -> None:
@@ -118,6 +119,84 @@ def test_exact_day_is_in_japan_and_duplicates_or_edits_invalidate_the_selected_v
     missing = retriever.retrieve_shared_decision(message, plan, ())
     assert missing and missing.selection == "missing_evidence" and not missing.hits
     assert store.get(today.id)
+    store.close()
+
+
+def test_named_project_shorthand_requires_a_unique_dated_decision_and_revalidates() -> None:
+    at = datetime(2026, 12, 5, 2, 0, tzinfo=UTC)
+    store = PersistentMemoryStore(":memory:", clock=lambda: at)
+    known, _ = store.create_shared_decision("冬燕作品展の招待状", "銅箔の縁", "光の反射が柔らかいから")
+    store.create("冬燕作品展では受付が九時に開く。", source="manual")
+    at = datetime(2026, 12, 6, 2, 0, tzinfo=UTC)
+    message = "昨日、冬燕作品展でどれを選んだんだっけ？"
+    retriever = MemoryRetriever(store)
+    plan = plan_memory_query(message, (), "general")
+    result = asyncio.run(retrieve_for_turn(
+        retriever, message, plan, (), labels=("冬燕作品展の招待状",), visible_count=2, planner=None,
+    )).retrieval
+    assert [hit.id for hit in result.hits] == [known.id]
+
+    unknown = "昨日、別冬燕作品展で何を選んだっけ？"
+    missing = retriever.retrieve_shared_decision(unknown, plan_memory_query(unknown, (), "general"), ())
+    assert missing and missing.selection == "missing_evidence"
+
+    other, _ = store.create_shared_decision("冬燕作品展の名札", "銀の縁", "落ち着いたから")
+    assert retriever.revalidate(result).hits  # Today's other decision cannot change yesterday's reference.
+    assert store.update(
+        other.id, other.content, timeline=other.timeline.model_copy(update={"occurred_at": known.timeline.occurred_at}),
+    )
+    assert retriever.revalidate(result).selection == "ambiguous"
+    assert not retriever.revalidate(result).hits
+    store.close()
+
+
+def test_prior_mention_is_not_a_request_for_a_superseded_state() -> None:
+    at = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    store = PersistentMemoryStore(":memory:", clock=lambda: at)
+    topic = "豆灯標本帳"
+    older, _ = store.create(
+        f"{topic}は以前、青で通し番号を付けていた。",
+        source="manual", timeline=MemoryTimeline(
+            horizon="ongoing", topic=topic, attribute="整理",
+            valid_from=datetime(2026, 12, 1, tzinfo=UTC), valid_until=datetime(2026, 12, 4, tzinfo=UTC),
+        ),
+    )
+    current, _ = store.create(
+        f"{topic}は順に見返せるように、白で通し番号を付けている。",
+        source="manual", timeline=MemoryTimeline(
+            horizon="ongoing", topic=topic, attribute="整理", valid_from=datetime(2026, 12, 4, tzinfo=UTC),
+        ),
+    )
+    retriever = MemoryRetriever(store)
+    for phrase, expected, temporal in [
+        (f"前に話した{topic}はどう整理してるんだっけ？", current, None),
+        (f"前に話した{topic}は当時どう整理してた？", older, "past"),
+    ]:
+        plan = plan_memory_query(phrase, (), "general")
+        assert plan.temporal == temporal
+        result = asyncio.run(retrieve_for_turn(
+            retriever, phrase, plan, (), labels=(topic,), visible_count=2, planner=None,
+        )).retrieval
+        assert [hit.id for hit in result.hits] == [expected.id]
+    store.close()
+
+
+def test_dated_decision_verb_binds_short_project_name_without_fuzzy_matching() -> None:
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    store = PersistentMemoryStore(":memory:", clock=lambda: now)
+    known, _ = store.create_shared_decision("青岬帳の留め具", "薄い紙帯", "荷物がかさばらない")
+    now = datetime(2026, 12, 6, 12, tzinfo=UTC)
+    retriever = MemoryRetriever(store)
+
+    def recall(text: str):
+        return retriever.retrieve_shared_decision(text, plan_memory_query(text, (), "general"), ())
+
+    exact = recall("昨日、一緒に決めた青岬帳の選択と理由を教えて。")
+    assert exact and [hit.id for hit in exact.hits] == [known.id]
+    similar = recall("昨日、一緒に決めた別青岬帳の選択と理由を教えて。")
+    assert similar and not similar.hits
+    loose = recall("昨日の青岬帳で何を選んだっけ？")
+    assert loose and not loose.hits
     store.close()
 
 

@@ -1,0 +1,234 @@
+/* The notebook keeps the conversation behind a single sheet. The header and
+   interruption controls are outside the scrolling region, as in Memory. */
+#app #settings-dialog[data-settings-view=personalization][data-policy-page] {
+  .settings-tabs, #settings-back, #settings-title, #paper-title, .settings-page-title { display:none; }
+  .settings-header {
+    position:absolute;
+    inset:12px 12px auto auto;
+    min-height:0;
+    padding:0;
+    z-index:4;
+    pointer-events:none;
+  }
+  .settings-header #settings-close { pointer-events:auto; }
+  .policy-cap {
+    min-height:68px;
+    display:flex;
+    flex:none;
+    align-items:center;
+    gap:4px;
+    padding:0 60px 0 12px;
+    color:#163a44;
+  }
+  .policy-cap button {
+    min-width:44px;
+    min-height:44px;
+    display:grid;
+    place-items:center;
+    padding:0;
+    border:0;
+    border-radius:50%;
+    background:transparent;
+    color:inherit;
+  }
+  .policy-cap button:hover { background:#163a440b; }
+  .policy-cap button[data-room-hint]::after { left:0; right:auto; }
+  .policy-cap .ui-icon { width:18px; height:18px; }
+  .policy-cap h3 { margin:0; line-height:1.55; font-size:16px; font-weight:600; }
+  .policy-cap h3:focus { outline:none; }
+  @media (max-width:860px) { .policy-cap { padding-left:6px; } }
+
+  #settings-personalization {
+    > details:not(:has(.policy-confirm:not([hidden]))), .policy-empty, #reflection-policy,
+    .policy-entry:not([open]), .policy-entry[open] > summary,
+    .policy-overview > div:not(:has(.policy-entry[open])),
+    .policy-entry:has(.policy-confirm:not([hidden])) > .policy-lead,
+    .policy-entry:has(.policy-source[open]) > :not(.policy-source),
+    .policy-source[open] > summary, &[data-policy-retry] .policy-overview { display:none; }
+    .policy-overview { margin:0; }
+    .policy-overview > div, .policy-entry[open] { padding:0; border:0; }
+    &:has(#behavior-reflection-current .policy-confirm:not([hidden])) {
+      .policy-overview, #behavior-reflection-panel > summary,
+      #behavior-reflection-current > :not(:has(.policy-confirm:not([hidden]))),
+      #behavior-reflection-current section > :not(:has(.policy-confirm:not([hidden]))) { display:none; }
+      #behavior-reflection-panel, #behavior-reflection-current section, .policy-row {
+        padding:0;
+        margin:0;
+        border:none;
+      }
+      .policy-row > div:first-child { grid-column:1 / -1; }
+      #behavior-reflection-current .policy-row > div:first-child > p {
+        font:500 19px/1.8 var(--policy-type);
+        margin-bottom:8px;
+      }
+    }
+  }
+}
+
+#app #settings-dialog[data-notebook] #settings-personalization {
+  /* The separate, per-session review tools live under Settings. Keep the
+     shortcuts available if a recording is running. */
+  #personalization-manual:not(:has(input:checked,[data-recording])) { display:none; }
+  .policy-heading:has(#policy-use-status[data-state=eligible]) {
+    position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+  }
+}
+
+#app #settings-dialog #settings-personalization {
+  --policy-type:"Yu Mincho","Hiragino Mincho ProN","Noto Serif JP",serif;
+  --policy-ink:#163a44;
+  --policy-muted:#47656c;
+  --policy-line:#dfe5df;
+  --policy-action:#1b5360;
+  color:var(--policy-ink);
+  gap:0;
+  min-width:0;
+  .persistent-memory-note { font-size:14px; line-height:1.75; color:var(--policy-muted); }
+  :is(summary,button):focus-visible { outline:2px solid var(--policy-action); outline-offset:-2px; }
+  .policy-overview { margin-block:0; }
+  .policy-heading { margin-block:6px 12px; }
+  #policy-use-status { color:var(--policy-muted); font-size:14px; }
+  &:has(#behavior-reflection-status:not(:empty)) .policy-empty,
+  &:has(#policy-retry:not([hidden])) .policy-empty { display:none; }
+  .policy-empty { margin:8px 0 18px; font:500 18px/1.85 var(--policy-type); }
+  .policy-entry:not([open]) > summary {
+    color:var(--policy-ink);
+    font:500 18px/1.75 var(--policy-type);
+    padding-block:11px;
+    letter-spacing:.025em;
+  }
+  .policy-entry > summary:hover { background:#163a4409; }
+  .policy-entry > summary > small, .policy-lead small {
+    color:#83503a;
+    font:14px/1.6 system-ui,sans-serif;
+  }
+  .policy-lead p {
+    margin:5px 0 16px;
+    color:var(--policy-ink);
+    font:500 20px/1.8 var(--policy-type);
+    letter-spacing:.025em;
+    white-space:pre-wrap;
+  }
+  .policy-source {
+    border-top:1px solid var(--policy-line);
+    margin:0;
+  }
+  .policy-source > summary {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    min-height:52px;
+    font-size:15px;
+    color:var(--policy-action);
+  }
+  .policy-source > summary::after {
+    content:"";
+    width:7px;
+    height:7px;
+    margin-right:8px;
+    transform:rotate(45deg);
+    border:solid currentColor;
+    border-width:1.5px 1.5px 0 0;
+  }
+  .policy-source[open] { border:0; }
+  .policy-source p { font-size:15px; color:var(--policy-muted); overflow-wrap:anywhere; white-space:pre-wrap; }
+  .policy-source time { display:block; margin-top:16px; color:#83503a; font-size:14px; }
+  .policy-source blockquote {
+    margin:14px 0;
+    color:var(--policy-ink);
+    font:500 18px/1.85 var(--policy-type);
+    white-space:pre-wrap;
+  }
+  .policy-row button, #personalization-manual button, #policy-retry {
+    min-height:44px;
+    padding:7px 14px;
+    line-height:1.55;
+    font-size:15px;
+    color:var(--policy-action);
+    background:transparent;
+    border:0;
+    border-radius:8px;
+    white-space:normal;
+  }
+  .policy-row button:disabled, #personalization-manual button:disabled { opacity:.6; }
+  .policy-row button:not(:disabled):hover, #personalization-manual button:not(:disabled):hover { background:#163a440c; }
+  .wish-actions-body {
+    margin:10px 0 0;
+    justify-content:flex-end;
+    gap:6px;
+  }
+  .wish-actions-body button:first-child, .wish-actions-body button:nth-child(2) { flex-basis:100%; }
+  .learned-actions .policy-action {
+    display:flex;
+    justify-content:flex-end;
+    margin-top:16px;
+  }
+  .learned-actions .policy-action:has(> .policy-confirm:not([hidden])) { margin-top:0; }
+  #policy-retry,
+  .learned-actions .policy-action > button,
+  .policy-confirm button[data-action-key],
+  .wish-actions-body button:last-child {
+    margin:0;
+    background:var(--policy-action);
+    color:white;
+    padding-inline:16px;
+    font-weight:600;
+    &:not(:disabled):hover { background:#103e49; }
+  }
+  .policy-confirm {
+    flex:1;
+    gap:8px;
+    align-items:baseline;
+  }
+  .policy-confirm p { margin:0; }
+  .policy-confirm p:last-of-type { margin-bottom:12px; }
+  .policy-confirm .policy-comparison, .policy-confirm .policy-question {
+    color:var(--policy-ink);
+    font:500 19px/1.75 var(--policy-type);
+    letter-spacing:.025em;
+  }
+  .policy-confirm .policy-comparison {
+    display:grid;
+    grid-template-columns:64px 1fr;
+    align-items:baseline;
+    padding-block:3px;
+  }
+  .policy-comparison + .policy-comparison {
+    padding-top:10px;
+    border-top:1px solid var(--policy-line);
+    color:var(--policy-action);
+  }
+  .policy-comparison span { font:14px/1.65 system-ui,sans-serif; color:var(--policy-muted); }
+  .policy-confirm button.is-danger[data-action-key] {
+    background:#9d3540;
+    color:white;
+    &:not(:disabled):hover { background:#85252f; }
+  }
+  #behavior-reflection-status:not(:empty) { margin-block:3px 12px; }
+  #behavior-reflection-status strong {
+    display:block;
+    margin-bottom:6px;
+    color:var(--policy-ink);
+    font:500 19px/1.8 var(--policy-type);
+  }
+  #policy-retry { display:block; margin:14px 0 0 auto; width:fit-content; }
+  #policy-retry[hidden] { display:none; }
+
+  .conversation-tool-panel { border-top:1px solid var(--policy-line); border-bottom:0; }
+  :is(.conversation-tool-panel,.inner-tool-panel) > summary { min-height:52px; font-weight:500; font-size:15px; }
+  .inner-tool-panel { padding:0; margin:0; }
+  #policy-learning .settings-consent { border-top:1px solid var(--policy-line); margin-top:12px; padding-top:6px; }
+  #policy-grant-status,.manual-in-use { margin-left:auto; font-size:14px; }
+  #personalization-manual .persistent-memory-note { margin:0 0 8px; }
+  #behavior-reflection-current section { margin:8px 0; }
+  #behavior-reflection-current .policy-row > div:first-child > p { font-size:16px; }
+  #behavior-reflection-current .policy-row small { font-size:14px; }
+  #behavior-reflection-current .policy-row .policy-action > button {
+    width:44px;
+    padding:0;
+    color:var(--policy-muted);
+    &:hover { color:#9d3540; }
+    .ui-icon { width:18px; height:18px; }
+    &::after { left:auto; right:0; transform:none; }
+  }
+}

@@ -1,6 +1,6 @@
 import type { SpeechOutput } from "./DialogueController";
 
-/** A mode switch permanently silences the old turn, even after switching back. */
+/** Withdrawing a shared target or backgrounding the page silences that turn until the next send. */
 export class PresentationSpeechOutput implements SpeechOutput {
   private turnAllowed = true;
 
@@ -27,6 +27,6 @@ export class PresentationSpeechOutput implements SpeechOutput {
   };
   public toggle(): void { if (this.isVisible()) this.output.toggle(); }
   public stop(): void { this.output.stop(); }
-  public discard(): void { this.output.discard?.(); }
+  public discard(announce?: boolean): void { this.output.discard?.(announce); }
   public dispose(): void { this.output.dispose(); }
 }

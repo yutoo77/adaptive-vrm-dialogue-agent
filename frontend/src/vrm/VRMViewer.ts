@@ -41,8 +41,9 @@ import {
 import { clampCameraSettings } from "../utils/math";
 import { getCharacterStatePreset } from "./CharacterStatePresets";
 import { CharacterController } from "./CharacterController";
-import { measureNeutralEyeHeight, resolveCameraFraming } from "./cameraFraming";
+import { deskAttention, measureNeutralEyeHeight, readerViewOffset, resolveCameraFraming } from "./cameraFraming";
 import { ExpressiveMotionController } from "./ExpressiveMotionController";
+import { RoomPosture } from "./RoomPosture";
 import { FrameRateMeter } from "./FrameRateMeter";
 import { GazeMotionController } from "./GazeMotionController";
 import { IdleMotionController } from "./IdleMotionController";
@@ -72,7 +73,6 @@ export interface VRMViewerEvents {
   readonly onLoadingChange: (loading: boolean, progress: number | null) => void;
   readonly onModelLoaded: (diagnostics: ModelDiagnostics) => void;
   readonly onModelMissing: () => void;
-  readonly onNotice: (message: string) => void;
   readonly onWarning: (message: string) => void;
   readonly onError: (message: string) => void;
   readonly onFps: (fps: number) => void;
@@ -88,23 +88,26 @@ export class VRMViewer {
   private readonly frameRate = new FrameRateMeter();
   private readonly placeholder = new Group();
   private readonly lookAtTarget = new Object3D();
-  private readonly ambientLight = new AmbientLight(new Color("#eef1ff"), 1.15);
-  private readonly keyLight = new DirectionalLight(new Color("#fffdfb"), 2.15);
-  private readonly rimLight = new DirectionalLight(new Color("#9da9eb"), 1.1);
+  private readonly ambientLight = new AmbientLight(new Color("#eff5f8"), 1.15);
+  private readonly keyLight = new DirectionalLight(new Color("#fff9ec"), 2.05);
+  private readonly rimLight = new DirectionalLight(new Color("#d3e6f1"), 0.65);
   private readonly controller: CharacterController;
   private readonly idleMotion = new IdleMotionController();
+  private readonly room = new RoomPosture();
   private readonly gazeMotion = new GazeMotionController();
   private readonly performanceMotion = new PerformanceMotionController();
   private readonly expressiveMotion = new ExpressiveMotionController();
   private readonly stageDirector = new StageDirector();
   private readonly resizeObserver: ResizeObserver;
+  private readonly workspace: HTMLElement | null;
+  private readonly readerObserver: MutationObserver | null;
+  private lensTransition: { start: number; w: number; h: number; fromX: number; fromY: number; fromZoom: number; toZoom: number; toX: number; toY: number } | null = null;
   private readonly reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
   private currentVRM: VRM | null = null;
   private currentModelHeight = 1.7;
   private currentModelBaseY = 0;
   private currentModelEyeHeight = 1.7 * 0.9;
   private cameraSettings: CameraSettings = DEFAULT_CAMERA_SETTINGS;
-  private companionFraming = false;
   private expressiveMotionEnabled = false;
   private stagecraftEnabled = false;
   private placeholderLean = 0;
@@ -130,6 +133,11 @@ export class VRMViewer {
 
     this.setupScene();
     this.container.append(this.renderer.domElement);
+    this.workspace = this.container.closest("#dialogue-workspace");
+    this.readerObserver = this.workspace ? new MutationObserver(() => this.reframe(true)) : null;
+    if (this.workspace) this.readerObserver?.observe(this.workspace, {
+      attributes: true, attributeFilter: ["data-daylight-reader", "data-room-wide"],
+    });
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.container);
     this.container.addEventListener("pointermove", this.handlePointerMove);
@@ -169,13 +177,19 @@ export class VRMViewer {
     this.idleMotion.setContinuityScale(continuity.motion_scale);
   }
 
+  public attentionOnDesk(client: { clientX: number; clientY: number }) {
+    const head = this.currentVRM?.humanoid.getRawBoneNode(VRMHumanBoneName.Head);
+    if (!head) return null;
+    const eyes = this.currentVRM?.lookAt?.getLookAtWorldPosition(new Vector3()) ?? head.getWorldPosition(new Vector3());
+    return deskAttention(eyes.project(this.camera), client, this.renderer.domElement.getBoundingClientRect());
+  }
+
   public setSceneAttention(target: { readonly x: number; readonly y: number } | null, cueOwnsMotion = false): void {
+    this.room.attending = target !== null;
     this.controller.setPointer(0, 0);
     this.gazeMotion.setAttention(target);
-    if (!this.companionFraming) {
-      this.expressiveMotion.setAttention(target);
-      this.stageDirector.setAttention(target, cueOwnsMotion);
-    }
+    this.expressiveMotion.setAttention(target);
+    this.stageDirector.setAttention(target, cueOwnsMotion);
   }
 
   public setExpressiveMotion(enabled: boolean): void {
@@ -211,6 +225,7 @@ export class VRMViewer {
   }
 
   public setStagePreferences(style: StagePreferences): void {
+    this.room.frequency = style.frequency ?? 1;
     this.stageDirector.setPreferences(style);
   }
 
@@ -227,7 +242,7 @@ export class VRMViewer {
   }
 
   private syncBodyMode(): void {
-    const enabled = this.expressiveMotionEnabled && !this.companionFraming;
+    const enabled = this.expressiveMotionEnabled;
     this.expressiveMotion.setEnabled(enabled && !this.stagecraftEnabled);
     this.stageDirector.setEnabled(enabled && this.stagecraftEnabled);
   }
@@ -237,17 +252,20 @@ export class VRMViewer {
   }
 
   public setListening(listening: boolean): void {
-    this.expressiveMotion.setListening(listening && !this.companionFraming);
-    this.stageDirector.setListening(listening && !this.companionFraming);
+    this.room.listening = listening;
+    this.expressiveMotion.setListening(listening);
+    this.stageDirector.setListening(listening);
   }
 
   public setQuietInput(state: "composing" | "recognizing" | null): void {
-    this.stageDirector.setQuietInput(this.companionFraming ? null : state);
+    this.room.composing = state !== null;
+    this.stageDirector.setQuietInput(state);
   }
 
   public setSpeaking(speaking: boolean): void {
-    this.expressiveMotion.setSpeaking(speaking && !this.companionFraming);
-    this.stageDirector.setSpeaking(speaking && !this.companionFraming);
+    this.room.speaking = speaking;
+    this.expressiveMotion.setSpeaking(speaking);
+    this.stageDirector.setSpeaking(speaking);
   }
 
   public reactToWave(strength?: number): boolean {
@@ -256,10 +274,11 @@ export class VRMViewer {
   }
 
   public cancelExpressiveMotion(): void {
+    this.room.cancel();
     this.performanceMotion.reset();
     this.expressiveMotion.cancel();
     this.stageDirector.cancel();
-    if (!this.companionFraming) this.gazeMotion.setAttention(null);
+    this.gazeMotion.setAttention(null);
   }
 
   public returnToEmotionalBaseline(): void {
@@ -278,6 +297,7 @@ export class VRMViewer {
   }
 
   public resetEmotionalContinuity(): void {
+    this.room.cancel();
     this.emotionalContinuity = null;
     this.expressiveMotion.cancel();
     this.stageDirector.cancel();
@@ -329,16 +349,6 @@ export class VRMViewer {
     return this.setCameraSettings(DEFAULT_CAMERA_SETTINGS);
   }
 
-  public setCompanionFraming(enabled: boolean): void {
-    this.companionFraming = enabled;
-    this.syncBodyMode();
-    this.ambientLight.intensity = enabled ? 2.35 : 1.15;
-    this.keyLight.intensity = enabled ? 4.25 : 2.15;
-    this.rimLight.intensity = enabled ? 2.25 : 1.1;
-    this.renderer.toneMappingExposure = enabled ? 1.05 : 1.0;
-    this.applyFraming();
-  }
-
   public async loadDefaultModel(startupBarrier?: Promise<unknown>): Promise<void> {
     if (startupBarrier) {
       const generation = this.loadGeneration;
@@ -373,6 +383,7 @@ export class VRMViewer {
     if (this.animationFrameId !== null) cancelAnimationFrame(this.animationFrameId);
     this.animationFrameId = null;
     this.resizeObserver.disconnect();
+    this.readerObserver?.disconnect();
     this.container.removeEventListener("pointermove", this.handlePointerMove);
     this.container.removeEventListener("pointerleave", this.handlePointerLeave);
     this.reducedMotionQuery.removeEventListener("change", this.handleReducedMotionChange);
@@ -405,10 +416,10 @@ export class VRMViewer {
 
   private setupScene(): void {
     this.scene.background = null;
-    this.keyLight.position.set(2.4, 4.2, 3.2);
+    this.keyLight.position.set(-2.6, 3.6, 3.3);
     this.keyLight.castShadow = true;
     this.keyLight.shadow.mapSize.set(1024, 1024);
-    this.rimLight.position.set(-3.5, 2.6, -1.5);
+    this.rimLight.position.set(2.8, 2.4, -1.5);
     this.scene.add(this.ambientLight, this.keyLight, this.rimLight);
 
     const floor = new Mesh(new PlaneGeometry(8, 8), new ShadowMaterial({ color: 0x59668f, opacity: 0.14 }));
@@ -480,7 +491,6 @@ export class VRMViewer {
 
       this.replaceModel(loaded.vrm);
       this.events.onModelLoaded(loaded.diagnostics);
-      this.events.onNotice("VRMモデルをブラウザ内で読み込みました。");
     } catch (error: unknown) {
       if (generation !== this.loadGeneration) return;
       const message = error instanceof ModelLoadError ? error.userMessage : "モデルの読み込みに失敗しました。";
@@ -499,6 +509,7 @@ export class VRMViewer {
   }
 
   private replaceModel(vrm: VRM): void {
+    this.room.reset();
     this.expressiveMotion.cancel();
     this.stageDirector.cancel();
     this.controller.detachVRM();
@@ -516,7 +527,12 @@ export class VRMViewer {
     this.measureModel(vrm);
     this.applyFraming();
     this.controller.attachVRM(vrm, this.lookAtTarget);
-    this.controller.setGazeFocus(this.companionFraming ? null : this.camera);
+    this.controller.setGazeFocus(this.camera);
+    // Establish the starting pose before the loading overlay leaves. Do not
+    // advance spring bones or the application/performance clock to do this.
+    this.controller.update(2, { breathOffset: 0, swayAngle: 0, bounceOffset: 0, blinkWeight: 0 },
+      { rootOffset: 0, headPitchOffset: 0, headRollOffset: 0 }, this.room.update(0, "idle", null));
+    vrm.update(0);
   }
 
   private measureModel(vrm: VRM): void {
@@ -542,7 +558,7 @@ export class VRMViewer {
 
   private applyFraming(): void {
     const settings = this.cameraSettings;
-    this.controller.setGazeFocus(this.companionFraming ? null : this.camera);
+    this.controller.setGazeFocus(this.camera);
     if (!this.currentVRM) {
       this.placeholder.scale.setScalar(settings.scale);
       this.placeholder.position.y = settings.modelOffset;
@@ -557,21 +573,36 @@ export class VRMViewer {
     this.controller.setRootBaseY(modelY);
     const { cameraY, targetY, distance } = resolveCameraFraming(
       this.currentModelHeight, this.currentModelEyeHeight, this.currentModelBaseY,
-      settings, this.companionFraming, this.camera.fov,
+      settings, this.camera.fov, this.camera.aspect,
     );
     this.camera.position.set(0, cameraY, distance);
     this.camera.lookAt(0, targetY, 0);
   }
 
-  private resize(): void {
+  private reframe(animate = false): void {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
     this.camera.aspect = width / height;
     this.expressiveMotion.setViewAspect(this.camera.aspect);
     this.stageDirector.setViewAspect(this.camera.aspect);
-    this.camera.updateProjectionMatrix();
+    const offset = readerViewOffset(width, height, this.workspace?.hasAttribute("data-daylight-reader") ?? false,
+      this.workspace?.hasAttribute("data-room-wide") ?? false);
+    const view = this.camera.view;
+    this.lensTransition = null;
+    if (animate && view && !resolveReducedMotion(this.reducedMotionMode, this.reducedMotionQuery.matches)) {
+      this.lensTransition = { start: performance.now(), w: width, h: height,
+        fromZoom: this.camera.zoom, toZoom: offset.zoom, fromX: view.offsetX, fromY: view.offsetY, toX: offset.x, toY: offset.y };
+    } else {
+      this.camera.zoom = offset.zoom;
+      this.camera.setViewOffset(width, height, offset.x, offset.y, width, height);
+    }
+    this.applyFraming();
+  }
+
+  private resize(): void {
+    this.reframe();
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setSize(width, height, false);
+    this.renderer.setSize(Math.max(1, this.container.clientWidth), Math.max(1, this.container.clientHeight), false);
   }
 
   private start(): void {
@@ -590,10 +621,20 @@ export class VRMViewer {
   }
 
   private renderFrame(elapsed: number): void {
+    // Existing render loop only; moving the lens does not alter eye contact, bones or gestures.
+    const lens = this.lensTransition;
+    if (lens) {
+      const t = MathUtils.clamp((globalThis.performance.now() - lens.start) / 240, 0, 1);
+      const ease = t * t * (3 - 2 * t);
+      this.camera.zoom = MathUtils.lerp(lens.fromZoom, lens.toZoom, ease);
+      this.camera.setViewOffset(lens.w, lens.h, MathUtils.lerp(lens.fromX, lens.toX, ease),
+        MathUtils.lerp(lens.fromY, lens.toY, ease), lens.w, lens.h);
+      if (t === 1) this.lensTransition = null;
+    }
     const delta = Math.min(elapsed, 0.05);
     const state = this.controller.getState();
     const preset = getCharacterStatePreset(state);
-    const motion = this.idleMotion.update(delta, preset.motion);
+    const motion = this.idleMotion.update(delta, preset.motion, Math.min(elapsed, .25));
     const gaze = this.gazeMotion.update(delta);
     const performance = this.performanceMotion.update(delta);
     const classic = this.expressiveMotion.update(elapsed, state);
@@ -604,10 +645,12 @@ export class VRMViewer {
     this.controller.setAmbientGaze(
       (gaze.offsetX * ambientScale + this.stageDirector.compositionalGazeX) * attentionScale,
       (gaze.offsetY * ambientScale + this.stageDirector.compositionalGazeY) * attentionScale,
+      this.room.attending,
     );
 
     if (this.currentVRM) {
-      this.controller.update(delta, motion, performance, expressive, stage !== null);
+      const pose = this.room.update(document.hidden ? 0 : elapsed, state, expressive, this.stageDirector.motion);
+      this.controller.update(delta, motion, performance, pose, stage !== null);
       this.currentVRM.update(delta);
     } else {
       this.placeholder.rotation.y = motion.swayAngle * 0.8;
@@ -659,6 +702,8 @@ export class VRMViewer {
   };
 
   private applyReducedMotion(enabled: boolean): void {
+    this.room.reduced = enabled;
+    if (enabled && this.lensTransition) this.reframe();
     this.idleMotion.setReducedMotion(enabled);
     this.gazeMotion.setReducedMotion(enabled);
     this.performanceMotion.setReducedMotion(enabled);

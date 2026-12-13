@@ -5,16 +5,17 @@ test("approves a scene-specific policy after a finalized turn, not before it", a
   await page.route("**/models/private/character.vrm", (route) => route.abort());
   await page.goto("/");
   await page.getByRole("button", { name: "設定", exact: true }).click();
-  await page.getByRole("tab", { name: "記憶", exact: true }).click();
-  await page.locator("summary").filter({ hasText: "接し方の振り返り" }).click();
-  await page.getByLabel("接し方を振り返る・承認済みの好みを使う").check();
+  await page.getByRole("tab", { name: "接し方", exact: true }).click();
+  await page.locator("#personalization-manual > summary").click();
+  await page.getByLabel("毎回候補を確認し、保存した好みを使う").check();
   await page.keyboard.press("Escape");
   try {
     await page.getByRole("textbox", { name: "メッセージ" }).fill(feedback);
     await page.getByRole("button", { name: "送信", exact: true }).click();
-    await page.getByRole("button", { name: "送信", exact: true }).waitFor();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     await page.getByRole("button", { name: "設定", exact: true }).click();
-    await page.getByRole("tab", { name: "記憶", exact: true }).click();
+    await page.getByRole("tab", { name: "接し方", exact: true }).click();
+    await page.locator("#personalization-manual > summary").click();
     const approvals = page.getByRole("button", { name: "この候補を承認", exact: true });
     await expect(approvals.first()).toBeVisible();
     const open = await page.request.get("/api/adaptation/policies");
@@ -23,7 +24,9 @@ test("approves a scene-specific policy after a finalized turn, not before it", a
       await approvals.first().click();
       await expect(approvals).toHaveCount(remaining - 1);
     }
-    await expect(page.locator("#reflection-policy")).toContainText("相談： 動き：控えめ");
+    await page.locator("#settings-back").click();
+    await page.locator("#reflection-policy summary").click();
+    await expect(page.locator("#reflection-policy li").filter({ hasText: "相談： 動き：控えめ" })).toBeVisible();
     const saved = await page.request.get("/api/adaptation/policies");
     const policies = await saved.json();
     expect(policies.general.motion).toBe("more");

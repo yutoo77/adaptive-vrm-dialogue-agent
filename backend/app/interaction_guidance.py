@@ -10,20 +10,27 @@ from app.adaptive_contract import (
     InteractionGuidance,
     Scene,
 )
-from app.adaptive_policy import former_feedback, infer_scene, may_reflect, transient_feedback
+from app.adaptive_policy import (
+    former_feedback,
+    infer_scene,
+    may_reflect,
+    ongoing_preference,
+    preference_priority,
+    transient_feedback,
+)
 from app.interaction import ResponseStyle
 from app.persistent_memory import PersistentMemory
 
 _SPLIT = re.compile(r"[。！？!?；;\r\n]+|けれども?|けど|ただし|[、，]\s*(?=(?:今回|今日|今夜)(?:は|だけ|に限))")
 _DIRECT = re.compile(
     r"ほしい|欲しい|好き|好み|助か|落ち着|お願い|教えて|話して|聞いて|答えて|返して|考えたい"
-    r"|読み上げて|戻して|落として|上げて|(?:空け|あけ|置い|おい|残し|詰め|つめ)て"
+    r"|説明して|解説して|読み上げて|戻して|落として|上げて|(?:空け|あけ|置い|おい|残し|詰め|つめ)て"
     r"|して(?:ください|くれる|もらえ)|方が(?:いい|聞きやすい)"
 )
 _DENIAL = re.compile(r"いらない|てほしくない|しないで|(?:じゃ|では)ない|ではなく|じゃなく|苦手")
 _SCENE_SCOPE = re.compile(
     r"(?:相談|学習|勉強|授業|雑談|開発(?:相談)?|実装|技術(?:説明|議論|設計|相談))"
-    r"(?:の?とき|の場面|中|に|では|なら)"
+    r"(?:(?:の?|する)(?:とき|時)|の場面|中|に|では|なら)"
 )
 _GENERAL_SCOPE = re.compile(r"普段|日頃|いつも")
 _RATE_SCOPE_NAMES = (
@@ -41,7 +48,7 @@ _SCOPED_RATE = re.compile(
     r"(?:ほしい|欲しい|ください|(?:で)?お願い(?:します)?|ね)?"
 )
 _FUTURE_SCOPE = re.compile(
-    rf"今後|次回(?:から|も|は)|これから(?:は|も)|これからの\s*{_SCENE_SCOPE.pattern}|次の(?:会話|相談|説明)から"
+    rf"今後|次回(?:から|も|は)|これから(?:は|も)|これから(?:の)?\s*{_SCENE_SCOPE.pattern}|次の(?:会話|相談|説明)から"
 )
 _SPOKEN_CADENCE = re.compile(r"声|発話|文間|文と文|文の間|話し方|話[しすせ]|読み上げ")
 _SPEECH_RATE = re.compile(
@@ -73,7 +80,7 @@ _VOICE_FACETS = frozenset({"cadence", "speech_rate"})
 
 _MODES: dict[GuidanceMode, re.Pattern[str]] = {
     "example_first": re.compile(
-        r"(?:具体例|身近な例|たとえ)(?:を|が)?(?:から|を先|先に|から先)|(?:まず|先に).{0,8}具体例"
+        r"(?:具体例|身近な例|たとえ|(?<![一実作事用])例)(?:を|が)?(?:から|を先|先に|から先)|(?:まず|先に).{0,8}具体例"
     ),
     "concept_first": re.compile(
         r"(?:原理|仕組み|全体像)(?:を|が)?(?:から|を先|先に|から先)|(?:まず|先に).{0,8}(?:原理|仕組み|全体像)"
@@ -293,16 +300,52 @@ def stored_guidance(memory: PersistentMemory) -> tuple[InteractionGuidance, ...]
     ) else ()
 
 
+def ongoing_guidance_spans(message: str) -> tuple[GuidanceSpan, ...]:
+    spans = tuple(
+        span for span in extract_guidance_spans(message)
+        if ongoing_preference(message[span.start:span.end])
+    )
+    if spans or not (may_reflect(message) and ongoing_preference(message)):
+        return spans
+    # Only the owner's affirmative replacement is applied ("今後は例からじゃなく、原理から説明して").
+    # Never infer a replacement by reversing a negation with no new value.
+    contrast = re.fullmatch(
+        r"(?P<old>[^。！？!?]{2,100}?)(?:じゃなく(?:て)?|ではなく(?:て)?)[、，\s]*(?P<new>[^。！？!?]{2,100})[。！!]?",
+        message.strip(),
+    )
+    if contrast is None:
+        return ()
+    old, new = contrast["old"], contrast["new"]
+    scope = _SCENE_SCOPE.search(old)
+    if _SCENE_SCOPE.search(new):
+        return ()
+    old_modes = {mode for mode, cue in _MODES.items() if cue.search(old)}
+    typed = extract_guidance_spans((scope[0] if scope else "今後は") + new)
+    items = tuple(item for span in typed for item in span.items)
+    if len(items) == 1 and len(old_modes) == 1:
+        old_mode = next(iter(old_modes))
+        if GUIDANCE_FACETS[old_mode] == items[0].facet and old_mode != items[0].mode:
+            return (GuidanceSpan(0, len(message), items),)
+    return ()
+
+
 def guidance_for_dialogue(
     memories: tuple[PersistentMemory, ...], scene: Scene, message: str, style: ResponseStyle,
+    *, durable_current: bool = False,
 ) -> GuidanceResolution:
     candidates: dict[GuidanceFacet, list[tuple[int, InteractionGuidance, PersistentMemory | None]]] = {}
     for memory in memories:
         for guidance in stored_guidance(memory):
             if guidance.scene in {"general", scene} and not (guidance.facet == "explanation" and style != "balanced"):
-                inferred = bool(memory.adaptation and memory.adaptation.origin == "behavior_hypothesis")
-                rank = (3 if guidance.scene == scene else 1) + int(not inferred)
+                rank = preference_priority(memory, guidance.scene, scene)
                 candidates.setdefault(guidance.facet, []).append((rank, guidance, memory))
+    if durable_current:
+        for span in ongoing_guidance_spans(message):
+            for guidance in span.items:
+                if guidance.scene in {"general", scene} and not (
+                    guidance.facet == "explanation" and style != "balanced"
+                ):
+                    candidates.setdefault(guidance.facet, []).append((8, guidance, None))
     direct_conflicts: set[GuidanceFacet] = set()
     for span in extract_guidance_spans(message, current=True):
         direct_conflicts.update(span.conflicts)
@@ -310,7 +353,7 @@ def guidance_for_dialogue(
             if guidance.scene in {"general", scene}:
                 if guidance.facet == "explanation" and style == "concise":
                     continue
-                candidates.setdefault(guidance.facet, []).append((5, guidance, None))
+                candidates.setdefault(guidance.facet, []).append((9, guidance, None))
     chosen: list[InteractionGuidance] = []
     current_facets: set[GuidanceFacet] = set()
     references: dict[str, PersistentMemory] = {}
@@ -323,7 +366,7 @@ def guidance_for_dialogue(
         if not winners or len({guidance.mode for guidance, _ in winners}) != 1:
             continue
         chosen.append(winners[0][0])
-        if best == 5:
+        if best >= 8:
             current_facets.add(facet)
         references.update({memory.id: memory for _, memory in winners if memory is not None})
     return GuidanceResolution(tuple(chosen), tuple(references.values()), frozenset(current_facets))

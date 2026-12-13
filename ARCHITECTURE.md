@@ -1,64 +1,53 @@
-# 構成と設計判断
+# 会話と経験がつながるまで
 
-一人のしずくを、向き合って話すWebと、日常に置くDesktopで使う。二つのアプリに記憶を複製せず、同じPCで稼働するFastAPIを正本にします。見え方と再生の責任は各クライアントに残し、Webだけ・定型応答だけでも起動できる構成です。
+一緒に見たものを後日思い出すには、「いま見えていること」「以前決めたこと」「誰が何を言ったか」を分けておく必要がある。モデルの返答と、記憶を書き換える権限も分離している。
 
 ```mermaid
-flowchart LR
-    subgraph PC[同じ PC]
-        Web[Adaptive Web<br/>文字・録音・画像・VRM] -->|Vite が Web 認証を付与| Core[FastAPI Core<br/>人格・対話・検索・発話権]
-        Desktop[Shizuku Desktop<br/>会話・控えめな描画・Quiet] -->|Electron メインに Desktop 認証| Core
-        Core -->|本文・確定した演技／声の指示| Web
-        Core -->|本文・確定した演技／声の指示| Desktop
-        Core <--> Retain[(SQLite<br/>承認した記憶・方針・根拠)]
-        Core <--> Volatile[RAM<br/>各セッションの短期文脈・一時候補]
-        Core --> Local[任意の Ollama・faster-whisper]
-        Core --> Voice[ローカル VOICEVOX]
-        Desktop -->|確定した本文だけを合成| Voice
-    end
-    Core -. 設定・同意した機能だけ .-> Remote[OpenAI API]
+flowchart TB
+  W["Web：入力・共有・声・VRM"] -->|確定した入力| A["FastAPI：認証・セッション・期限"]
+  D["Desktop：別の認証と会話"] --> A
+  A --> C["文脈の組み立て"]
+  C <-->|短期履歴・実際に届いた声かけ| R["RAM / セッション単位"]
+  S[("SQLite / 記憶・経験・根拠・版・用途別同意")] -->|利用できる関連項目| C
+  C --> M["定型応答 / Ollama / OpenAI"]
+  M --> G["配信前と確定前に依存先を再照合"]
+  G -->|NDJSON・確定した返答| W
+  G --> R
+  G -->|確定したターン| L["バックグラウンドで候補化・検証"]
+  W -->|提示・再生の受領通知| L
+  L --> V["原文・対象・権限・版を再確認"]
+  V -->|有効な更新のみ| S
+  W <-->|発話権| T["Core 内の期限付き仲裁"]
+  D <-->|発話権| T
 ```
 
-Webの会話表示はReact、入力や設定は既存DOM制御。Three.js・VRMの描画ループはその外に置きます。Electronも描画・入力と権限を持つメインプロセスを分け、レンダラーから任意のHTTP・IPC・ファイル操作はできません。
+図は主要な依存関係。WebもDesktopもアプリ内のクライアントで、外部サービスへのリクエストは用途ごとに制限する。DesktopはWebの全機能を実行できるわけではない。
 
-## 人格、経験、今の状況
+## 返答を出す
 
-1. 固定人格、現在の入力、短期文脈、許可された視覚情報、関連記憶を区別して組み立てます。記憶や画像の文字列はシステム権限ではありません。その場の明示的な希望は、長期の接し方より先に扱います。
-2. 永続記憶には時点・適用範囲・来歴・版を持たせます。検索は文字の重なりを基準にし、設定がある場合だけ端末内の埋め込みを併用。候補と採用結果を区別し、無関係な記憶は使いません。SQLiteの行が正本で、埋め込みは本文の版に従う派生データです。
-3. 会話の振り返りは確定した範囲で、通常応答とは別に行います。推定や評価を確定事実にせず、本人が根拠と適用先を確認して承認するまで保存・更新しません。承認された方針は場面に応じて説明順・話速・文間・動きへ届きます。モデルの重みを学習する機能ではありません。
-4. 共有画像の候補は対象IDと同じ観測内のインデックスで選びます。対象を一意に決められないときに、名前だけで別の候補へ飛ばないようにします。画像の差し替え・解除で古い参照を失効させ、承認済みの共同選択とは区別します。視線は画面上の演出で、現実の視線や気持ちを推定するものではありません。
+1. [Webの入口](frontend/src/main.ts) は文字、または端末内で認識した音声を送る。[クライアント](frontend/src/dialogue/DialogueClient.ts) と [FastAPI](backend/app/main.py) が要求を識別し、セッションごとに進行を管理する。
+2. [人格](backend/app/character_profile.py) と [文脈](backend/app/context_builder.py) に、その会話の履歴、[記憶検索](backend/app/memory_retrieval.py) で選んだ有効な情報、現在の希望、許可された観測を組み合わせる。語彙検索と任意の端末内Embeddingは候補探しの道具。過去の選択は現在の好みに昇格させない。
+3. [Provider](backend/app/providers.py) が生成する。NDJSONは本文を逐次渡し、最後に確定またはエラーを伝える。遅い初回出力、途中の無進捗と[全体の期限](backend/app/dialogue_deadlines.py)を分ける。到達したか不明なPOSTをWebが自動で繰り返さない。
+4. [音声列](frontend/src/speech/StreamingSpeechQueue.ts) は文ごとに準備し、再生に合わせて口形・演技を進める。停止と生成取消は別。生成中に採用した記憶などの版の変更を検知すれば残りの配信を打ち切るが、すでに聞こえた部分や外に届いた入力を巻き戻すことはできない。
 
-[文脈の組み立て](backend/app/context_builder.py) · [記憶の検索](backend/app/memory_retrieval.py) · [SQLite](backend/app/persistent_memory.py) · [振り返り](backend/app/experience_reflection.py) · [画像参照の解決](backend/app/visual_grounding.py)
+## 覚える、見直す、忘れる
 
-## 応答と身体表現は別々に止められる
+| 判断 | 意味を解釈する部分 | プログラムが制限する部分 |
+| --- | --- | --- |
+| 「前からそうだった」か「今変わった」か | [候補・照合](backend/app/semantic_memory.py)。必要なら追加検索後に再構成し、別の推論で検証 | [学習ジョブ](backend/app/semantic_memory_learning.py) と [SQLite](backend/app/persistent_memory.py) が本人の引用、版、有効性、保存直前の変更を確認 |
+| 好みかもしれない | [仮説](backend/app/memory_hypothesis.py) に別の経験や反証を対応付ける | 少ない根拠を確定事実として使わない。期限、利用停止、撤回を区別 |
+| 「今日は短く」「勉強は例から」 | [明示希望の解釈](backend/app/semantic_adaptation.py) で範囲を分ける | [発言受理時の世代](backend/app/semantic_adaptation_learning.py) と保存時の場面・軸を照合。今の意思を過去の方針より優先 |
+| 実際の声や説明への感想 | [経験学習](backend/app/behavior_learning.py) は感想を届いた行動に対応付ける | [根拠の管理](backend/app/behavior_store.py) で重複や反対評価を扱う。再生予定は再生証跡ではない |
 
-- **生成と確定：** FastAPIはNDJSONで暫定本文を送ります。停止受付と履歴確定の境界をロックで管理し、停止が先なら未確定の会話と記憶を保存しません。確定開始後の取消しは成立しないことを通知します。外部モデルや長い処理を状態管理ロックの中で待ちません。
-- **Webの再生：** 閉じた区間で合成を進め、再生とは別の列で扱います。未確定表示と実際の音声は別です。停止した後に未再生の音や古い演技を始めることはありませんが、すでに流れた先行音声は消せません。
-- **Desktopの再生：** 暫定表示は文字だけ。確定後、最初の1文のWAVが利用でき次第再生し、次の1文だけを準備します。文の境界が曖昧ならまとめて合成します。失敗時は文字へ戻り、勝手に再送・再生しません。
-- **身体：** 5母音の近似口形、視線、表情、仕草を区間の実再生時間とつなげます。生成側は許可された演技の種類と値だけを提案し、任意のスクリプトや関節命令を実行しません。未確定の状態や接続が終わった後の通知も再生に使いません。
+同じ希望が記憶と接し方の両方で候補になったとき、発言IDと根拠中の値を照合する。先に一般記憶になった自動の写しは専用の方針へまとめる。取り消し後の遅延処理には、元の発言中の引用範囲を照合できる短期の長さとハッシュを使い、同じ希望を残さないようにする。これは同じ発言を根拠にした重複の防止で、あらゆる言い換えを検出する仕組みではない。
 
-[対話・確定・取消し](backend/app/main.py) · [Web音声キュー](frontend/src/speech/StreamingSpeechQueue.ts) · [Reactの表示境界](frontend/src/ui/DialoguePresentation.tsx)
+本人が選んだ自動処理と、手動で候補を確認する振り返りは別の入口。外部の意味整理が担当する発言でモデルが保存を見送っても、別の規則で同じ発言を強制保存しない。設定していない場合の[端末内の自動記憶](backend/app/everyday_memory.py)は扱える表現が限られる。学習はモデルの重みの更新ではない。
 
-## 二つの画面の発話を協調する
+## 一緒に見る、静かに待つ
 
-同じCoreを使う対応クライアントの間で、一つの発話権を管理します。起動IDと、取得時に発行した権利IDが一致している間だけ更新・返却できます。文間も同じ権利のままです。本人の操作通知は、自発発話を見送るために使います。入力文字や押したキーは通知しません。割り込みを要求しただけでは、次の側へ権利を移しません。
+- [観測](backend/app/vision.py) と [指示の解決](backend/app/visual_grounding.py) を分ける。[視覚由来の決定](backend/app/visual_decision_learning.py) は端末内の意味判断と、対象・世代・本人発言の検証を組み合わせる。共有中の発言を外部で整理できても、それだけで観測文や画像まで送れるわけではない。
+- 後日、[共同体験の想起](backend/app/shared_decision_recall.py) に使うのは有効な保存内容。視覚由来の記録を外部対話で参照する場合は[専用の許可](backend/app/learning_consent.py)も必要。理由だけを直す場合は、判断した日と選択を保持する。理由が未記録なら、条件や提案から補わないよう対話モデルに指示する。保存時も引用を含む本人の文を調べ、質問の断片を理由にしない。
+- [声かけの判断](backend/app/proactive_planner.py) と [実行条件](backend/app/living_policy.py) を分ける。待機も正しい判断。実際に届いた言葉だけを次の短い返事につなぎ、表示と発声で二重に数えない。
+- [認証](backend/app/core_auth.py) はクライアントの操作範囲を制限する。[発話権](backend/app/core_speech_lease.py) はインスタンス・有効期限を確認し、対応した二つの画面の読み上げを仲裁する。別Coreや未対応クライアントには効かない。
 
-- **Core：** 期限付き権利はRAMのみ。Coreは1ワーカーで起動し、再起動直後は旧権利の期限が過ぎるまで新しい交付を待ちます。
-- **Web：** 許可されたときだけWeb Audioの出力を開きます。AudioContext内の期限とAudioWorkletの確認を併用し、UIのタイマーだけに止音を任せません。更新失敗・非表示・停止時は出力を閉じます。
-- **Desktop：** Rendererが権利を直接取得せず、メインプロセスが音声区間と許可期限を管理します。再生側は出力を停止する期限を持ち、止音を確認してから権利を返します。確認不能なら期限切れを待ちます。
-
-非対応の旧クライアントや、別Core・別アプリの音までは制御しません。認証付きCoreの接続・能力を確認できないときは、対応クライアントは文字へ戻ります。通常のWeb単独起動は、プロキシとBackendの両方が単独モードであると確認した場合に限り、共有権利を使わず再生できます。
-
-会話後の自発提案は別の任意機能です。Desktopでは確定した会話の後のみ、表示・声・外部モデルを別々に許可します。Quiet・非表示・入力中には譲り、提案にも根拠となる記憶の現在の版と、音声なら有効な権利が必要です。待機中の定期生成や任意のOS操作はしません。
-
-[認証とクライアントの範囲](backend/app/core_auth.py) · [発話権](backend/app/core_speech_lease.py) · [Webの出力制御](frontend/src/speech/CoreSpeechCoordinator.ts) · [外部送信とプライバシー](SECURITY.md)
-
-## 実装を読む順
-
-| 追う経路 | 実装と検査 |
-| --- | --- |
-| 二つのランタンのうち、選んだ「右」を次の発話へ渡す | Webの[共有対象](frontend/src/perception/sharedFocus.ts) → [参照解決](backend/app/visual_grounding.py) → [観測と選択の検査](backend/tests/test_visual_grounding.py) |
-| 選んだ理由を承認し、別セッションで呼び出し、訂正・失効を扱う | [承認UI](frontend/src/perception/SharedDecisionReview.ts) → [記憶の保存](backend/app/persistent_memory.py) → [共同選択の想起](backend/app/shared_decision_recall.py) → [共同選択の検査](backend/tests/test_shared_decision_memory.py)／[会話の失効検査](frontend/e2e/longitudinal-memory.spec.ts) |
-| 接し方の候補から、承認した方針を声と動きに届ける | [振り返り](backend/app/experience_reflection.py) → [Webの演技指揮](frontend/src/vrm/StageDirector.ts) → [振り返りの検査](backend/tests/test_experience_reflection.py) |
-| 発話が競合したとき、もう一方を鳴らさない | [Coreの発話権](backend/app/core_speech_lease.py) → [Webの再生前確認](frontend/src/speech/CoreSpeechCoordinator.ts) → [権利・期限・再起動の検査](backend/tests/test_core_speech_lease.py) |
-
-これらのテストは契約の一部を調べるものです。人が聞いた自然さや、二つの実アプリでどの経路まで動いたかは[技術評価](docs/TECHNICAL_EVALUATION.md)で区別しています。
+[動かし方](docs/DEMO.md) · [境界と制約](SECURITY.md) · [評価](docs/TECHNICAL_EVALUATION.md)

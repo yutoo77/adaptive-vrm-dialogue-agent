@@ -12,6 +12,7 @@ from app.conversation import (
     SessionExcerpt,
     SessionRevision,
     compact_text,
+    dialogue_groups,
 )
 from app.interaction import ResponseStyle
 from app.interaction_guidance import (
@@ -82,6 +83,10 @@ _GUIDANCE_SCENES: dict[DialoguePurpose, str] = {
 }
 
 
+def style_from_preference(text: str) -> ResponseStyle | None:
+    return _APPROVED_PREFERENCES.get(text.rstrip("。"))
+
+
 def build_context(
     snapshot: DialogueContext,
     message: str,
@@ -97,6 +102,7 @@ def build_context(
     guidance_memories: tuple[PersistentMemory, ...] = (),
     approved_acting_preferences: str | None = None,
     historical_recall: bool = False,
+    durable_current: bool = False,
     max_context_chars: int = MAX_CONTEXT_CHARS,
 ) -> DialogueContext:
     brief = interpret_turn(message)
@@ -105,11 +111,7 @@ def build_context(
     effective_style = selected_style
     guidance_style = selected_style
     if adapt:
-        choices = {
-            _APPROVED_PREFERENCES[text.rstrip("。")]
-            for text in preference_texts
-            if text.rstrip("。") in _APPROVED_PREFERENCES
-        }
+        choices = {style for text in preference_texts if (style := style_from_preference(text)) is not None}
         if brief.explicit_style is not None:
             effective_style = guidance_style = brief.explicit_style
         elif not (minimal_exchange or brief.intent == "listen") and selected_style == "balanced" and len(choices) == 1:
@@ -125,8 +127,14 @@ def build_context(
     }
     dependencies = [dep for dep in snapshot.history_dependencies if dep not in history_sources]
     previous = snapshot.recent_messages
-    recent = [previous[index:index + 2] for index in range(0, len(previous) - 1, 2)]
+    recent = dialogue_groups(previous)
     history = []
+    if (brief.phatic and brief.intent != "closing" and previous
+            and previous[-1].source == "initiative" and len(previous[-1].content) <= remaining):
+        # A brief acknowledgment can refer to a genuinely delivered opener,
+        # even when ordinary context is omitted for a short social turn.
+        history.append(previous[-1])
+        remaining -= len(previous[-1].content)
     if not minimal_exchange and recent:
         pair = recent[-1]
         size = sum(len(item.content) for item in pair)
@@ -140,10 +148,12 @@ def build_context(
     speech_gap_ms = 0
     speed_percent = 100
     speed_source = None
+    guidance_dependencies = ()
     if adapt:
         possible_guidance = () if minimal_exchange else guidance_memories
         resolved = guidance_for_dialogue(
             possible_guidance, purpose, unquoted_text(message), guidance_style,
+            durable_current=durable_current,
         )
         speech_gap_ms = cadence_gap_ms(resolved.items)
         speed_percent = speech_speed_percent(resolved.items)
@@ -152,7 +162,7 @@ def build_context(
         # Audio guidance is enforced by playback, not by putting it into the character's wording.
         applied = {
             item for item in resolved.items
-            if (item.facet == "cadence" and speech_gap_ms) or (item.facet == "speech_rate" and speed_percent != 100)
+            if item.facet in {"cadence", "speech_rate"}
         }
         learned_explanation = {
             rule for row in resolved.records
@@ -179,10 +189,11 @@ def build_context(
                 for item in dialogue_guidance:
                     if item in learned_explanation and item.mode in {"example_first", "concept_first"}:
                         approved_opening = item.mode
-        dependencies.extend(
+        guidance_dependencies = tuple(
             (row.id, row.revision, row.content_hash)
             for row in resolved.records if applied.intersection(stored_guidance(row))
         )
+        dependencies.extend(guidance_dependencies)
 
     # Only carry an approved policy if it fits as a complete block. It cannot grow after this budget applies.
     for advice in (snapshot.acting_preferences, approved_acting_preferences):
@@ -218,7 +229,7 @@ def build_context(
             for excerpt in chosen:
                 dependencies.extend(excerpt.dependencies)
             remaining -= len(summary or "")
-    # Keep complete recent turns; never orphan an assistant message.
+    # Keep complete recent turns and any delivered initiative that followed them.
     for pair in reversed(recent) if may_include_previous else ():
         size = sum(len(item.content) for item in pair)
         if size > remaining:
@@ -238,6 +249,13 @@ def build_context(
             # Some standalone providers supply an already-bounded string rather than session excerpts.
             summary = snapshot.session_summary
         remaining -= len(summary or "")
+    if may_include_previous and snapshot.corrected_thread and remaining:
+        earlier = "訂正前の利用者の発言（作業の文脈のみ。現在の事実の根拠にしない）：\n" + "\n".join(
+            "・" + text for text in snapshot.corrected_thread
+        )
+        if len(earlier) + 1 <= remaining:
+            summary = (summary + "\n" if summary else "") + earlier
+            remaining -= len(earlier) + 1
     dependencies.extend(dependency for row in history for dependency in row.dependencies)
 
     return replace(
@@ -247,6 +265,7 @@ def build_context(
         session_summary=summary,
         session_excerpts=chosen,
         session_recent_excerpts=(),
+        corrected_thread=(),
         relevant_memories=tuple(memories),
         emotional_continuity=None if adapt and brief.topic_changed else snapshot.emotional_continuity,
         purpose=purpose,
@@ -269,6 +288,7 @@ def build_context(
         speech_speed_percent=speed_percent,
         speech_speed_source=speed_source,
         history_dependencies=tuple(dict.fromkeys(dependencies)),
+        guidance_dependencies=guidance_dependencies,
         input_chars=max_context_chars - remaining,
     )
 

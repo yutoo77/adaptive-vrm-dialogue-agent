@@ -9,7 +9,7 @@ const glance = { ...identity, id: "glance-1", source: "shared", sourceId: "study
 const show = { ...identity, id: "initiative-1", source: "initiative", sourceId: "local-offer", kind: "show" } as const;
 const speak = { ...show, id: "initiative-2", kind: "speak" } as const;
 const base: PerceptionSnapshot = {
-  epoch: 3, scene: "casual", nowMs: 1200, mode: "dialogue", visible: true, focused: true,
+  epoch: 3, scene: "casual", nowMs: 1200, visible: true, focused: true,
   modalOpen: false, quiet: false, composing: false, microphoneBusy: false, thinking: false, foregroundSpeech: false,
   expressive: true, sharedActive: false, initiativeEnabled: true, initiativeVoiceEnabled: true, voiceAvailable: true, owner: null,
   authorities: {
@@ -50,7 +50,6 @@ describe("shadow Perception–Action admission", () => {
     [wave, { nowMs: 1099 }, "not_yet"],
     [wave, { nowMs: 1600 }, "expired"],
     [{ ...wave, confidence: 0.67 }, {}, "weak_observation"],
-    [wave, { mode: "experience" }, "dialogue_mode"],
     [wave, { visible: false }, "background"],
     [wave, { focused: false }, "background"],
     [wave, { modalOpen: true }, "modal"],
@@ -141,7 +140,6 @@ describe("shadow Perception–Action admission", () => {
 // Comparison models distinct frontend entry guards, not the outcomes after Stage Director/Backend rejection.
 function beforeIngress(events: readonly PerceptionEvent[], s: PerceptionSnapshot): number {
   return events.filter((event) => {
-    if (s.mode !== "dialogue") return false;
     switch (event.kind) {
       case "wave": case "nod": return !s.thinking && s.expressive && s.nowMs - event.atMs <= 700;
       case "glance": return s.sharedActive && s.authorities.shared?.id === event.sourceId;

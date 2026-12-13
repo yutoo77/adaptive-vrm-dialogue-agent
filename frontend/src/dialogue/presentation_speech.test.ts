@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { PresentationSpeechOutput } from "./PresentationSpeechOutput";
 
-describe("mode-separated speech", () => {
-  it("does not resurrect a cancelled old turn after leaving and returning", () => {
+describe("turn-scoped speech presentation", () => {
+  it("does not resurrect a suspended old turn when the page becomes visible again", () => {
     const output = { speak: vi.fn(), beginStreaming: vi.fn(), appendStreamingText: vi.fn(), appendStreamingCue: vi.fn(), completeStreaming: vi.fn(),
       stop: vi.fn(), toggle: vi.fn(), dispose: vi.fn(), discard: vi.fn() };
     let visible = true;
@@ -16,7 +16,7 @@ describe("mode-separated speech", () => {
     const stage = { type: "stage_cue", segment_index: 0, text: "前の文。", direction: { intent: "empathy", intensity: .4 } } as const;
     gate.appendStreamingCue(stage);
     gate.completeStreaming("取消と競合した確定応答。");
-    gate.speak("通常モードに戻っても古い発話はしない");
+    gate.speak("画面に戻っても古い発話はしない");
     expect(output.completeStreaming).not.toHaveBeenCalled();
     expect(output.appendStreamingCue).not.toHaveBeenCalled();
     expect(output.speak).not.toHaveBeenCalled();

@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Event
 
 import pytest
@@ -11,6 +12,7 @@ from app.character_profile import DEFAULT_CHARACTER_PROFILE
 from app.config import ConfigurationError, Settings
 from app.conversation import ConversationMemoryStore, DialogueContext
 from app.interaction import ResponseStyle
+from app.longitudinal_memory import MemoryTimeline
 from app.main import create_app
 from app.performance import PerformancePlan
 from app.persistent_memory import PersistentMemoryStore
@@ -53,6 +55,13 @@ def build_client(settings: Settings | None = None) -> TestClient:
     )
 
 
+def test_dialogue_reflection_is_available_without_installing_the_archived_game() -> None:
+    paths = build_client().app.openapi()["paths"]
+    assert not any(path.startswith("/api/experience/") for path in paths)
+    assert any("experience-reflection" in path for path in paths)
+    assert "/api/dialogue/stream" in paths
+
+
 def test_health_reports_mock_without_exposing_a_secret() -> None:
     response = build_client().get("/api/health")
 
@@ -70,6 +79,7 @@ def test_health_reports_mock_without_exposing_a_secret() -> None:
         "emotional_continuity_max_carry_turns": 2,
         "persistent_memory_enabled": True,
         "persistent_memory_count": 0,
+        "dialogue_timing": {"total_ms": 30_000, "idle_ms": 15_000},
         "character": DEFAULT_CHARACTER_PROFILE.model_dump(mode="json"),
     }
 
@@ -475,6 +485,72 @@ def test_persistent_memory_crud_and_clear() -> None:
     assert updated.json()["item"]["content"] == "青い鳥と星空が好き"
     assert deleted.json() == {"id": memory_id, "deleted": True}
     assert cleared.json() == {"deleted_count": 0}
+
+
+@pytest.mark.parametrize("state", ["disabled", "expired", "quota"])
+@pytest.mark.parametrize("path", ["/api/dialogue", "/api/dialogue/stream"])
+def test_rejected_explicit_save_never_reports_success(state: str, path: str) -> None:
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    store = PersistentMemoryStore(":memory:", max_items=1, clock=lambda: now)
+    history = ConversationMemoryStore()
+    content = "架空の資料には銀の栞"
+    existing, _ = store.create(
+        "別の架空の記憶" if state == "quota" else content,
+        timeline=MemoryTimeline(expires_at=now + timedelta(days=1)) if state == "expired" else None,
+    )
+    if state == "disabled":
+        store.set_enabled(existing.id, False)
+    elif state == "expired":
+        now += timedelta(days=2)
+    before = store.list()
+    client = TestClient(create_app(settings=Settings(), persistent_memory_store=store, conversation_store=history))
+    response = client.post(path, json=dialogue_payload(f"覚えて：{content}"))
+    expected_code = "invalid_memory" if state == "quota" else "inactive_memory"
+    expected_status = 422 if state == "quota" else 409
+    if path.endswith("/stream"):
+        assert response.status_code == 200
+        events = [json.loads(line) for line in response.text.splitlines()]
+        assert events[-1]["type"] == "error"
+        assert events[-1]["error"]["code"] == expected_code
+        assert not any(event["type"] == "complete" for event in events)
+    else:
+        assert response.status_code == expected_status
+        assert response.json()["detail"]["code"] == expected_code
+    assert store.list() == before
+    assert history.history(SESSION_A) == ()
+    manual = client.post("/api/memories", json={"content": content})
+    if state == "quota":
+        assert manual.status_code == 422
+        assert manual.json()["detail"]["code"] == "invalid_memory"
+    else:
+        # The collection API still reports an idempotent lookup, not an
+        # acknowledgement that an inactive record was saved or reactivated.
+        assert manual.status_code == 200
+        assert manual.json()["created"] is False
+        assert manual.json()["item"]["id"] == existing.id
+    assert store.list() == before
+    assert client.post(path, json=dialogue_payload("こんにちは")).status_code == 200
+    assert len(history.history(SESSION_A)) == 2
+
+
+def test_web_delete_requires_the_displayed_revision_when_supplied() -> None:
+    client = build_client()
+    created = client.post("/api/memories", json={"content": "架空の読書会は火曜です"}).json()["item"]
+    path = "/api/memories/" + created["id"]
+    updated = client.patch(path, json={
+        "content": "架空の読書会は水曜です", "expected_revision": created["revision"],
+    }).json()["item"]
+
+    invalid = client.delete(path, params={"expected_revision": 0})
+    stale = client.delete(path, params={"expected_revision": created["revision"]})
+    assert invalid.status_code == 422
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "stale_memory"
+    assert client.get("/api/memories").json()["items"] == [updated]
+
+    latest = client.delete(path, params={"expected_revision": updated["revision"]})
+    assert latest.status_code == 200 and latest.json()["deleted"] is True
+    assert client.delete(path, params={"expected_revision": updated["revision"]}).status_code == 404
 
 
 def test_dialogue_rejects_blank_and_oversized_messages() -> None:

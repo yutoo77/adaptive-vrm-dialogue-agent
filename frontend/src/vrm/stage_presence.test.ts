@@ -133,6 +133,38 @@ describe("turn-taking presence", () => {
     expect(frameAfter(actor, 1, "idle").chestPitch).toBe(0);
   });
 
+  it("lets a new draft supersede a silent reply gesture without replaying it after the draft pause", () => {
+    const actor = director();
+    actor.setDirection("explanation");
+    frameAfter(actor, .1, "explaining");
+    expect(actor.motion).toBe("explain");
+    actor.setQuietInput("composing");
+    frameAfter(actor, .35, "explaining");
+    expect(actor.motion).toBeNull();
+    expect(actor.update(STEP, "explaining")!.rightLowerRoll).toBeCloseTo(0, 5);
+    frameAfter(actor, 1.5, "explaining");
+    actor.setDirection("explanation");
+    frameAfter(actor, .6, "explaining");
+    expect(actor.motion).toBeNull();
+    actor.setQuietInput(null);
+    frameAfter(actor, .2, "explaining");
+    expect(actor.motion).toBeNull();
+  });
+
+  it("lets actual speech keep its timed gesture when the user drafts the next message", () => {
+    const actor = director();
+    actor.setSpeaking(true);
+    expect(actor.beginSpeechInterval(1, { intent: "explanation", intensity: .5 }, 1400, "speaking"))
+      .toBe("explain");
+    actor.setQuietInput("composing");
+    frameAfter(actor, .35, "speaking");
+    expect(actor.motion).toBe("explain");
+    actor.endSpeechInterval(1);
+    actor.setSpeaking(false);
+    frameAfter(actor, .6, "idle");
+    expect(actor.motion).toBeNull();
+  });
+
   it("does not replay a pending greeting over a genuinely uncued spoken interval", () => {
     const actor = director();
     actor.setDirection("greeting");

@@ -261,6 +261,40 @@ def test_future_scoped_requests_do_not_apply_before_approval_or_block_a_one_turn
     assert (topic_not_policy.speech_speed_percent, topic_not_policy.speech_speed_source) == (92, "current")
 
 
+@pytest.mark.parametrize("header", ["相談：", "技術相談 : ", "学習："])
+def test_scene_header_preserves_one_turn_feedback_without_a_durable_proposal(store, header):
+    for request, voice, motion in (
+        ("今日は少し速く話してください。", (0, 108), "normal"),
+        ("今回は文と文の間を長めに空けてほしい。", (360, 100), "normal"),
+        ("今回は身振りを控えめにしてほしい。", (0, 100), "less"),
+    ):
+        message = header + request
+        turn = ExperienceTurn(turn_id="a" * 32, message=message, scene=infer_scene(message))
+        window = ExperienceWindow(turns=(turn,), approved=())
+        assert not asyncio.run(local_proposals(window, ApprovedMemorySnapshot()))
+        context = dialogue(store, message)
+        assert (context.speech_gap_ms, context.speech_speed_percent) == voice
+        policy = resolve_policy_from_snapshot((), turn.scene, message)
+        assert policy.motion == motion
+        assert policy.sources["motion"] == ("current" if motion == "less" else "default")
+        assert store.active() == ()
+
+
+def test_scene_header_temporary_clause_does_not_hide_separate_future_feedback(store):
+    message = "相談：今日は少し速く話してください。今後の相談では身振りを控えめにしてほしい。"
+    turn = ExperienceTurn(turn_id="a" * 32, message=message, scene="consultation")
+    window = ExperienceWindow(turns=(turn,), approved=())
+    proposal, = asyncio.run(local_proposals(window, ApprovedMemorySnapshot()))
+    assert proposal.evidence[0].quote == "今後の相談では身振りを控えめにしてほしい"
+    assert not proposal.guidance
+    assert [(rule.scene, rule.axis, rule.level) for rule in proposal.rules] == [
+        ("consultation", "motion", "less"),
+    ]
+    assert dialogue(store, message).speech_speed_percent == 108
+    assert resolve_policy_from_snapshot((), "consultation", message).sources["motion"] == "default"
+    assert store.active() == ()
+
+
 @pytest.mark.parametrize("instruction", ["余計な間を入れず", "余分な間を置かず"])
 def test_spoken_extra_pause_request_in_technical_consultation_keeps_its_scope(store, instruction):
     spoken = f"文と文の間に{instruction}、次の文に移ってほしい。"

@@ -22,8 +22,36 @@ async function chooseImage(page: Page, color: string): Promise<void> {
   await page.locator("#vision-file").setInputFiles({
     name: "synthetic.jpg", mimeType: "image/jpeg", buffer: await fixtureJpeg(page, color),
   });
-  await expect(page.getByRole("button", { name: "画像を確認" })).toBeEnabled();
+  await page.locator("[data-reader-manage]").click();
+  await expect(page.getByRole("button", { name: "画像を読み取る" })).toBeEnabled();
 }
+
+test("mobile source chooser uses the keyboard and reveals only the selected still", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 760 });
+  let sends = 0;
+  await page.route("**/api/vision/observe", async (route) => {
+    sends += 1;
+    await route.abort();
+  });
+  await page.goto("/");
+  await page.locator("#vision-open").click();
+  const pick = page.getByRole("button", { name: "画像を選ぶ", exact: true });
+  await expect(page.getByRole("button", { name: "カメラを使う" })).toBeVisible();
+  await expect(page.locator("#vision-current")).toBeHidden();
+  await expect(page.locator("#vision-permissions")).toBeHidden();
+  await expect(page.locator("[data-camera-device-fields]")).toBeHidden();
+  const file = page.waitForEvent("filechooser");
+  await pick.press("Enter");
+  await (await file).setFiles({ name: "synthetic.jpg", mimeType: "image/jpeg", buffer: await fixtureJpeg(page, "#537684") });
+  await expect(page.locator("#shared-reader")).toBeVisible();
+  await page.locator("[data-reader-manage]").press("Enter");
+  await expect(page.locator("#vision-preview")).toBeVisible();
+  await expect(page.locator("#vision-current-source")).toHaveText("選んだ画像");
+  expect(sends).toBe(0);
+  await page.getByRole("button", { name: "外す" }).press("Enter");
+  await expect(page.locator("#vision-current")).toBeHidden();
+  await expect(pick).toBeFocused();
+});
 
 test("only explicit confirmation sends a still, then only text goes into dialogue", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -38,8 +66,10 @@ test("only explicit confirmation sends a still, then only text goes into dialogu
   await page.getByRole("button", { name: "見せる", exact: true }).click();
   await chooseImage(page, "#3671ab");
   expect(visionCalls).toBe(0);
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
   await expect(page.locator("#vision-status")).toHaveText("合成の青いカップ");
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   expect(visionCalls).toBe(1);
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
   const sent = page.waitForRequest("**/api/dialogue/stream");
@@ -52,9 +82,10 @@ test("only explicit confirmation sends a still, then only text goes into dialogu
     target_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
   });
   await expect(page.locator("#dialogue-presentation")).toContainText("合成の青いカップ");
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeVisible();
-  await page.getByRole("tab", { name: "体験", exact: true }).click();
-  await page.getByRole("tab", { name: "対話", exact: true }).click();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
+  await page.locator("#vision-open").click();
+  await page.getByRole("button", { name: "共有を終了" }).click();
+  await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "見せる", exact: true })).toBeVisible();
 });
 
@@ -76,14 +107,14 @@ test("changing shared target discards the older analysis even if it responds lat
   await page.goto("/");
   await page.getByRole("button", { name: "見せる", exact: true }).click();
   await chooseImage(page, "#1357aa");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
   await expect.poll(() => calls).toBe(1);
   await chooseImage(page, "#aa4455");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
   await expect(page.locator("#vision-status")).toHaveText("新しい画像");
   release();
   await expect(page.locator("#vision-status")).toHaveText("新しい画像");
-  await page.getByRole("button", { name: "共有を解除" }).click();
+  await page.getByRole("button", { name: "共有を終了" }).click();
   await expect(page.locator("#vision-preview")).toBeHidden();
 });
 
@@ -104,7 +135,7 @@ test("closing the share dialog abandons a pending observation but allows recheck
   });
   await page.goto("/");
   const open = page.locator("#vision-open");
-  const observe = page.getByRole("button", { name: "画像を確認" });
+  const observe = page.getByRole("button", { name: "画像を読み取る" });
   await open.click();
   await chooseImage(page, "#627258");
   await observe.click();
@@ -129,8 +160,10 @@ test("uncertain detection gives retake advice and does not start an implicit fol
   await page.goto("/");
   await page.getByRole("button", { name: "見せる", exact: true }).click();
   await chooseImage(page, "#656565");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
   await expect(page.locator("#vision-status")).toContainText("見せたい部分を大きくして");
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   await expect(page.getByLabel("一緒に見るもの")).toBeHidden();
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
   const input = page.getByRole("textbox", { name: "メッセージ" });
@@ -145,7 +178,7 @@ test("uncertain detection gives retake advice and does not start an implicit fol
   expect(explicit.visual_context.observation).toEqual({
     description: "対象を判別できませんでした。", visibility: "unclear",
   });
-  await send.waitFor();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   const followUp = await submit("色は？");
   expect(followUp.visual_context).toBeUndefined();
 });
@@ -154,31 +187,32 @@ test("reviewed motion feedback changes the active preference and can be disabled
   const feedback = "もう少し大きく手を振ってくれる方が好き";
   await page.goto("/");
   await page.getByRole("button", { name: "見せる", exact: true }).click();
+  await page.locator("#vision-performance > summary").click();
   await page.getByLabel("しぐさを豊かに").check();
   await expect(page.locator("#motion-preference")).toBeHidden();
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
-  await page.getByRole("button", { name: "設定", exact: true }).click();
-  await page.getByRole("tab", { name: "記憶", exact: true }).click();
-  await page.locator("summary").filter({ hasText: "対話の補助" }).click();
-  await page.getByLabel("記憶の候補を提案する").check();
+  await page.locator("#settings-open").click();
+  await page.locator("#settings-tab-memory").click();
+  await page.locator("[data-paper-go=mode]").click();
+  const suggestions = page.getByRole("button", { name: "候補から選ぶ", exact: true });
+  await suggestions.click();
+  await expect(suggestions).toHaveAttribute("aria-pressed", "true");
   await page.keyboard.press("Escape");
   try {
     await page.getByRole("textbox", { name: "メッセージ" }).fill(feedback);
     await page.getByRole("button", { name: "送信", exact: true }).click();
     await expect(page.locator("#dialogue-presentation")).toContainText(feedback);
-    await page.getByRole("button", { name: "送信", exact: true }).waitFor();
-    await page.getByRole("button", { name: "設定", exact: true }).click();
-    await page.getByRole("tab", { name: "記憶", exact: true }).click();
-    await expect(page.getByRole("region", { name: "記憶の候補" })).toBeVisible();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
+    await page.locator("#memory-review-open").click();
+    await expect(page.getByRole("dialog", { name: "このことを覚えておく？" })).toBeVisible();
     await page.getByRole("button", { name: "承認して保存" }).click();
-    await expect(page.getByRole("region", { name: "記憶の候補" })).toBeHidden();
-    await page.keyboard.press("Escape");
+    await expect(page.locator("#memory-candidate-review")).toBeHidden();
     await page.getByRole("button", { name: "見せる", exact: true }).click();
     await expect(page.locator("#motion-preference")).toHaveText("手振り：少し大きめ");
     await page.getByRole("button", { name: "閉じる", exact: true }).click();
-    await page.getByRole("button", { name: "設定", exact: true }).click();
-    await page.getByRole("tab", { name: "記憶", exact: true }).click();
-    await page.getByLabel("保存した記憶を使う").uncheck();
+    await page.locator("#settings-open").click();
+    await page.locator("#settings-tab-memory").click();
+    await page.locator("#use-persistent-memory").uncheck();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "見せる", exact: true }).click();
     await expect(page.locator("#motion-preference")).toBeHidden();
@@ -205,13 +239,15 @@ test("chooses one visible object and keeps that target for a short follow-up", a
   await page.goto("/");
   await page.getByRole("button", { name: "見せる", exact: true }).click();
   await chooseImage(page, "#20324f");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   await page.getByLabel("一緒に見るもの").selectOption("1");
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
   await page.getByRole("textbox", { name: "メッセージ" }).fill("この画像について教えて");
   await page.getByRole("button", { name: "送信", exact: true }).click();
   await expect(page.locator("#dialogue-presentation")).toContainText("画像の右側に、本が見えるよ。");
-  await page.getByRole("button", { name: "送信", exact: true }).waitFor();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   const sent = page.waitForRequest("**/api/dialogue/stream");
   await page.getByRole("textbox", { name: "メッセージ" }).fill("色は？");
   await page.getByRole("button", { name: "送信", exact: true }).click();
@@ -236,7 +272,9 @@ test("a unique region replaces previous focus, but ambiguity cannot carry a prev
   const focus = page.getByLabel("一緒に見るもの");
   await open.click();
   await chooseImage(page, "#265372");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   await expect(focus.locator("option")).toHaveText([
     "画像全体", "カップ（左・青）の候補1", "カップ（右・白）", "カップ（左・青）の候補2",
   ]);
@@ -245,7 +283,7 @@ test("a unique region replaces previous focus, but ambiguity cannot carry a prev
   const input = page.getByRole("textbox", { name: "メッセージ" });
   const send = page.getByRole("button", { name: "送信", exact: true });
   async function submit(message: string) {
-    await send.waitFor();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     const request = page.waitForRequest("**/api/dialogue/stream");
     await input.fill(message);
     await send.click();
@@ -263,7 +301,7 @@ test("a unique region replaces previous focus, but ambiguity cannot carry a prev
   expect(ambiguous.target_id).not.toBe(right.target_id);
   await expect(page.locator(".shared-focus")).toHaveCount(0);
   expect(await submit("色は？")).toBeUndefined();
-  await send.waitFor();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await open.click();
   await expect(focus).toHaveValue("");
 });
@@ -292,7 +330,9 @@ test("a committed reply for the previous focus cannot reopen visual follow-ups",
   await page.goto("/");
   await page.getByRole("button", { name: "見せる", exact: true }).click();
   await chooseImage(page, "#25385f");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   await page.getByLabel("一緒に見るもの").selectOption("0");
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
   const draft = page.getByRole("textbox", { name: "メッセージ" });
@@ -316,11 +356,11 @@ test("a committed reply for the previous focus cannot reopen visual follow-ups",
   await expect(page.locator("#dialogue-presentation")).toContainText("画像の左側に、カップが見えるよ。");
   await expect(page.locator(".shared-focus")).toHaveCount(0);
   const unrelated = page.waitForRequest("**/api/dialogue/stream");
-  await send.waitFor();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await draft.fill("色は？");
   await send.click();
   expect((await unrelated).postDataJSON().visual_context).toBeUndefined();
-  await send.waitFor();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   const current = page.waitForRequest("**/api/dialogue/stream");
   await draft.fill("この画像について教えて");
   await send.click();
@@ -367,9 +407,12 @@ test("grounds audible replay in the current image and withdraws it when the focu
   await page.goto("/");
   const openVision = page.locator("#vision-open");
   await openVision.click();
+  await page.locator("#vision-performance > summary").click();
   await page.getByLabel("しぐさを豊かに").check();
   await chooseImage(page, "#254079");
-  await page.getByRole("button", { name: "画像を確認" }).click();
+  await page.getByRole("button", { name: "画像を読み取る" }).click();
+  await page.locator("#vision-permissions > summary").click();
+  await page.getByLabel("確認した説明をこの会話に使う").check();
   const focus = page.getByLabel("一緒に見るもの");
   await focus.selectOption("1");
   const closeVision = page.getByRole("button", { name: "閉じる", exact: true });
