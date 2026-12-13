@@ -46,7 +46,7 @@ test("conversation performance preserves quiet, joyful and questioning replies",
     await expect(page.locator("#dialogue-log .is-assistant p")).toHaveText(sample.reply);
     await expect(page.locator("#performance-status")).toHaveAttribute("data-emotion", sample.emotion);
     await expect(page.locator("#performance-detail")).toHaveText(sample.label);
-    await expect(page.getByRole("button", { name: "送信" })).toBeEnabled();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     await expect(page.locator("#dialogue-error")).toBeHidden();
     await page.unroute("**/api/dialogue/stream");
   }

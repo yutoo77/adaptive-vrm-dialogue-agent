@@ -148,8 +148,9 @@ export class SpeechController {
   public speak(
     text: string, performancePlan?: PerformancePlan, onStarted?: () => void,
     authorizePlayback?: (signal: AbortSignal) => Promise<boolean>,
+    rateAdjustment?: SpeechRateAdjustment,
   ): void {
-    this.speakWithVoice(text, performancePlan, onStarted, this.voiceSettings, authorizePlayback);
+    this.speakWithVoice(text, performancePlan, onStarted, this.voiceSettings, authorizePlayback, rateAdjustment);
   }
 
   private speakWithVoice(

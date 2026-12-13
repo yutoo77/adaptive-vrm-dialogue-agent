@@ -1,0 +1,29 @@
+/* One reading cue while waiting. A failed output connection is an action,
+   not a disabled voice selector. Input and output probes never share a button. */
+#app #settings-dialog #settings-voice {
+  .room-voice:has(#voice-progress:not(:empty)) > :not(.voice-wait),
+  .voice-wait:has(#voice-progress:empty),
+  .room-voice #voice-options:disabled { display:none }
+  .voice-wait {min-height:min(182px,33dvh)}
+  .voice-wait span {display:flex;align-items:center;min-height:54px;font-size:16px}
+  #voice-progress:not(:empty) {
+    margin:8px 0; font-size:15px;line-height:1.75;color:var(--room-accent);
+  }
+  #voice-connection[data-only-catalog-error] #speech-status-message {display:none}
+  #voice-connection .voice-settings-footer {
+    align-items:flex-start; flex-direction:column; gap:12px;
+  }
+  .voice-input-check {margin:2px 0 16px}
+  #voice-input-target {margin:0 0 9px}
+  :is(#voice-input-status-message,#speech-status-message,#voice-settings-note) {
+    font-size:15px;line-height:1.75;overflow-wrap:anywhere;
+    text-wrap:pretty; flex:none; color:var(--room-ink);margin:0;
+  }
+  :is(#voice-refresh,#voice-input-retry):not([hidden]) {
+    display:inline-flex;justify-content:center;align-items:center;
+    min-height:46px;min-width:112px;padding:0 16px;
+    font-size:15px;font-weight:550;border:0;border-radius:9px;
+    background:var(--room-accent);color:white;
+  }
+  :is(#voice-refresh,#voice-input-retry):enabled:hover { background:var(--room-ink) }
+}

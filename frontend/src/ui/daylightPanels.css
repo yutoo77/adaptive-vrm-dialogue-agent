@@ -1,0 +1,98 @@
+/* Surfaces sit beside the conversation. A modal still owns keyboard focus;
+   its backdrop should not turn the rest of the room into an indistinct backdrop. */
+#history-dialog, #settings-dialog, #vision-dialog {
+  --sheet-inset: clamp(16px, 3.2vw, 56px);
+  inset: auto auto clamp(18px, 8dvh, 78px) var(--sheet-inset);
+  width: clamp(350px, 33vw, 466px);
+  height: auto;
+  max-height: min(80dvh, 740px);
+  max-width: calc(100vw - 2 * var(--sheet-inset));
+  margin: 0;
+  padding: 0;
+  color: #253d49;
+  background: #fcfdfc;
+  border: 1px solid rgb(113 143 153 / 32%);
+  border-radius: 19px;
+  box-shadow: 0 12px 40px -14px rgb(42 66 78 / 28%);
+}
+#history-dialog::backdrop, #settings-dialog::backdrop, #vision-dialog::backdrop {
+  background: rgb(39 59 70 / 7%);
+  backdrop-filter: none;
+}
+#history-dialog header, :is(#settings-dialog,#vision-dialog) > .settings-header {
+  min-height: 52px;
+  padding: 6px 10px 6px 20px;
+  border-bottom: 1px solid var(--line);
+}
+#history-dialog h2, :is(#settings-dialog,#vision-dialog) > header h2 {
+  margin: 0 auto 0 0; font-size: 17px; font-weight: 600; letter-spacing: .02em;
+}
+#history-dialog #dialogue-log {
+  padding: 16px 20px 22px; gap: 16px; min-height: 0;
+  scrollbar-gutter: auto;
+}
+#history-dialog .dialogue-message { align-self: start; max-width: 100%; padding: 0; background: transparent; }
+#history-dialog .dialogue-message.is-user { border-radius: 0; border-left: 2px solid #b4c8cd; padding-left: 10px; }
+#history-dialog .dialogue-message > span { color: #526d78; font-weight: 550; margin-bottom: 2px; }
+#history-dialog .dialogue-message > p { font-size: 15px; line-height: 1.7; }
+#settings-dialog .settings-tabs { padding: 8px 16px; gap: 4px; }
+#settings-dialog .settings-tabs button {
+  border: 0; border-radius: 18px; min-height: 38px; padding: 6px 12px; color: #47616d;
+}
+#settings-dialog .settings-tabs [aria-selected=true] { color: #233e4d; background: #e6eef0; }
+#settings-dialog .settings-body, #vision-dialog .vision-body { padding: 4px 20px 16px; }
+#settings-dialog :is(.settings-section,.tool-section) { padding: 14px 0; }
+#settings-dialog .settings-body :is(summary, h3) { font-size: 15px; }
+#settings-dialog .settings-body summary { min-height: 46px; padding-block: 9px; }
+#settings-dialog .response-style-control {
+  display: flex; flex-direction: row; justify-content: space-between; align-items: center;
+  color: var(--ink); font-size: 15px; margin: 3px 0; min-height: 46px;
+}
+#settings-dialog select, #vision-dialog select {
+  padding: 7px 9px; min-height: 38px; max-width: 100%; min-width: 0;
+  border: 1px solid #bdcccf; border-radius: 10px; background: #f8faf9; color: var(--ink); font: inherit;
+}
+#settings-dialog input[type=range] { min-height: 32px; accent-color: var(--accent); }
+/* Real checkbox elements retain system focus and keyboard behavior. */
+:is(#settings-dialog,#vision-dialog) .voice-auto-stop-row > input[type=checkbox] {
+  appearance: none; flex: 0 0 auto; width: 32px; height: 19px; margin: 0 3px;
+  border: 1px solid #879ba3; border-radius: 999px; background-color: #e3e9eb;
+  background-image: radial-gradient(circle at 8px 50%, #526974 5.7px, transparent 6.7px);
+}
+:is(#settings-dialog,#vision-dialog) .voice-auto-stop-row > input:checked {
+  background-color: #355b6c; background-image: radial-gradient(circle at 22px 50%, white 5.7px, transparent 6.7px);
+}
+@media (forced-colors: active) {
+  :is(#settings-dialog,#vision-dialog) .voice-auto-stop-row > input[type=checkbox] { appearance: auto; }
+}
+#settings-dialog .voice-options {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px 12px; align-items: center; margin: 0;
+}
+#settings-dialog .voice-options > label { font-size: 15px; font-weight: 500; }
+#settings-dialog .voice-options > select { width: auto; max-width: 100%; }
+#voice-preview, #settings-dialog .voice-settings-footer button {
+  width: auto; min-height: 36px; padding: 5px 12px; margin: 0; justify-self: start;
+  border: 1px solid var(--line); border-radius: 18px; background: #f4f8f8; color: var(--accent); font-size: 14px;
+}
+#voice-tuning { grid-column: 1 / -1; }
+.voice-tuning-controls { display: grid; gap: 8px; padding: 0 2px 12px; }
+#settings-dialog .voice-settings-footer { gap: 8px; }
+#settings-dialog .connection-note { border: none; }
+#settings-dialog :is(#voice-settings-note,#speech-status-message):empty { display: none; }
+#settings-dialog > #toast {
+  position: static; flex: 0 0 auto; max-width: none; margin: 0;
+  border: 0; border-top: 1px solid var(--line); border-radius: 0;
+  box-shadow: none; background: #eef4f4; padding: 8px 18px; font-size: 14px;
+}
+#settings-dialog > #toast[data-type=error] { color: #712f3a; background: #fff1ef; }
+.app-shell > #toast { top: calc(var(--rim-y) + 59px); right: var(--rim-x); bottom: auto; pointer-events: none; }
+@media (max-width: 800px) {
+  #history-dialog, #settings-dialog, #vision-dialog {
+    inset: auto max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    width: auto; max-width: none; height: auto; max-height: 75dvh; border-radius: 18px;
+  }
+  #settings-dialog .settings-tabs button { min-height: 44px; }
+}
+@media (max-height: 525px) {
+  #history-dialog, #settings-dialog, #vision-dialog { inset-block-end: 5px; max-height: 94dvh; }
+}

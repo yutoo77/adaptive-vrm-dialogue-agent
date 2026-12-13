@@ -56,7 +56,17 @@ def test_approved_states_use_japanese_calendar_day_and_keep_current_distinct() -
     assert not _find(retriever, on_date=date(2026, 7, 1)).hits
 
 
-@pytest.mark.parametrize("comparison", ("以前と今を比べるとどう違う？", "当時といまではどう違う？"))
+@pytest.mark.parametrize("query", (
+    "前回と今回で変わった？", "当時の色が変わったのは今週？", "以前の説明で「今と比較」と言った？",
+))
+def test_comparison_requires_a_current_time_reference(query: str) -> None:
+    assert plan_memory_query(query, (), "general").temporal != "comparison"
+
+
+@pytest.mark.parametrize("comparison", (
+    "以前と今を比べるとどう違う？", "当時といまではどう違う？",
+    "以前と今でどう変わったっけ？", "前回といまでの変化は？",
+))
 def test_natural_then_and_now_comparison_resolves_both_approved_states(comparison: str) -> None:
     store = _new_store()
     try:

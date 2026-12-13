@@ -43,6 +43,11 @@ _THIRD_PARTY = re.compile(
     r"^(?:私の|僕の|うちの)?(?:同僚|友人|友達|母|父|姉|妹|弟|兄|先輩|後輩|知人|先生|家族|彼女?|皆)(?:が|は)"
 )
 _FORMER = re.compile(r"^(?:前は|以前は|昔は|これまでは|今までは)")
+_ONGOING = re.compile(
+    r"今後|これから|今から(?:は|も)|次回(?:から|も)|普段|日頃|いつも|毎回|基本(?:的には|は)|"
+    r"(?:相談|説明|勉強|学習|授業|雑談|開発|技術説明)(?:のとき(?:は)?|では|なら)|"
+    r"(?:する|話す|説明する)(?:とき|時)は"
+)
 _RETRACT = re.compile(r"(?:取り消|とりけ|撤回|忘れて|なしに|やめに|無効に)")
 _DURABLE = re.compile(
     r"(?:今後|これから|普段|基本(?:的には|は)|日頃|いつも|毎回)|"
@@ -118,7 +123,12 @@ def infer_scene(message: str) -> Scene:
 
 
 def transient_feedback(text: str) -> bool:
-    return bool(_TEMPORARY.match(text.strip()) or _TEMPORARY_ANYWHERE.search(text))
+    clause = text.strip()
+    header = _SCENE_HEADER.match(clause)
+    if header and header[0].endswith((":", "：")):
+        # A scene label does not turn "today/this turn" into a durable preference.
+        clause = clause[header.end():].lstrip()
+    return bool(_TEMPORARY.match(clause) or _TEMPORARY_ANYWHERE.search(clause))
 
 
 def may_contain_sensitive_text(text: str) -> bool:
@@ -139,6 +149,10 @@ def may_forget(text: str) -> bool:
 
 def former_feedback(text: str) -> bool:
     return bool(_FORMER.match(text.strip()))
+
+
+def ongoing_preference(text: str) -> bool:
+    return bool(_ONGOING.search(text)) and not transient_feedback(text) and not former_feedback(text)
 
 
 def _condition_scene(text: str) -> Scene:
@@ -273,7 +287,7 @@ def stored_rules(item: PersistentMemory) -> tuple[AdaptiveRule, ...]:
         return ()
     if item.adaptation is not None:
         return item.adaptation.rules if item.adaptation.content_hash == item.content_hash else ()
-    # Limited migration-free compatibility with otherwise valid PR #22 rows.
+    # Limited migration-free compatibility with otherwise valid legacy rows.
     if wave := classify_wave_feedback(item.content):
         return (AdaptiveRule(scene="general", axis="wave", level="more" if wave == "expressive" else "less"),)
     if level := _LEGACY_STYLE.get(item.content.rstrip("。")):
@@ -289,18 +303,25 @@ def resolve_policy(
 
 def resolve_policy_from_snapshot(
     memories: tuple[PersistentMemory, ...], scene: Scene, message: str = "",
+    *, durable_current: bool = False,
 ) -> AdaptivePolicy:
     selectable: dict[Axis, list[tuple[int, Level, str | None]]] = {axis: [] for axis in AXES}
     for memory in memories:
         for rule in stored_rules(memory):
             if rule.scene in (scene, "general"):
-                inferred = bool(memory.adaptation and memory.adaptation.origin == "behavior_hypothesis")
-                rank = (3 if rule.scene == scene else 1) + int(not inferred)
+                rank = preference_priority(memory, rule.scene, scene)
                 selectable[rule.axis].append((rank, rule.level, memory.id))
+    if durable_current:
+        for span in extract_rule_spans(message):
+            if not ongoing_preference(message[span.start:span.end]):
+                continue
+            for rule in span.rules:
+                if rule.scene in (scene, "general"):
+                    selectable[rule.axis].append((8, "normal" if span.action == "retire" else rule.level, None))
     for span in extract_rule_spans(message, current=True):
         for rule in span.rules:
             if rule.scene in (scene, "general") or transient_feedback(message[span.start:span.end]):
-                selectable[rule.axis].append((5, rule.level, None))
+                selectable[rule.axis].append((9, rule.level, None))
     levels: dict[Axis, Level] = {}
     sources: dict[Axis, PolicySource] = {}
     matches: set[str] = set()
@@ -316,8 +337,18 @@ def resolve_policy_from_snapshot(
             conflicts.append(axis)
             levels[axis], sources[axis] = "normal", "conflict"
         else:
-            levels[axis], sources[axis] = distinct.pop(), "current" if rank == 5 else "approved"
+            levels[axis], sources[axis] = distinct.pop(), "current" if rank >= 8 else "approved"
             matches.update(memory_id for _, memory_id in chosen if memory_id is not None)
     return AdaptivePolicy(
         scene=scene, **levels, sources=sources, memory_ids=tuple(sorted(matches)), conflicts=tuple(conflicts),
     )
+
+
+def preference_priority(memory: PersistentMemory, source_scene: Scene, current_scene: Scene) -> int:
+    origin = memory.adaptation.origin if memory.adaptation else None
+    exact = source_scene == current_scene
+    if origin == "behavior_hypothesis":
+        return 2 if exact else 1
+    # A fresh owner correction overrides the legacy record in the same scope;
+    # it does not erase the manual record or an exception scoped more narrowly.
+    return (5 if exact else 3) + int(origin == "explicit_preference_auto")

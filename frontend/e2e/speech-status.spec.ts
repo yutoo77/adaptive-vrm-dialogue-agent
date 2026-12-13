@@ -18,7 +18,7 @@ async function sendGreeting(page: Page): Promise<void> {
   await page.getByRole("textbox", { name: "メッセージ", exact: true }).fill("こんにちは");
   await page.getByRole("button", { name: "送信", exact: true }).click();
   await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(1);
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
 }
 
 test("initial missing optional speech stays quiet and keeps keyboard access to details", async ({ page }) => {
@@ -27,20 +27,31 @@ test("initial missing optional speech stays quiet and keeps keyboard access to d
     if (new URL(request.url()).pathname === "/api/speech") synthesisRequests++;
   });
   await speechHealth(page, "unavailable");
+  await page.route("**/api/speech/voices", route => route.fulfill({
+    status: 503, json: { detail: { code: "voice_catalog_unavailable", message: "声の一覧を取得できません。" } },
+  }));
   await page.goto("/");
   const status = page.locator("#speech-status");
   await expect(status).toHaveAttribute("data-speech-state", "unavailable");
   await expect(page.locator("#speech-status-summary")).toHaveText("音声未接続");
-  await expect(status).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(status).toBeHidden();
   await expect(status.locator(".speech-status-dot")).toBeHidden();
   expect(synthesisRequests).toBe(0);
 
-  const details = page.getByRole("button", { name: "音声出力の詳細", exact: true });
+  const details = page.getByRole("button", { name: "設定", exact: true });
   await details.focus();
   await details.press("Enter");
+  await page.getByRole("tab", { name: "音声", exact: true }).press("Enter");
   await expect(page.locator("#settings-dialog")).toBeVisible();
   await expect(page.locator("#speech-status-message")).toHaveText(CONNECTION_DETAIL);
+  await expect(page.locator("#voice-settings-note")).toHaveAttribute("data-catalog-offline", "");
+  await expect(page.locator("#voice-settings-note")).toBeHidden();
   await expect(page.getByRole("button", { name: "再接続", exact: true })).toBeEnabled();
+  await speechHealth(page, "ready");
+  await page.locator("#voice-refresh").click();
+  await expect(status).toHaveAttribute("data-speech-state", "available");
+  await expect(page.locator("#voice-settings-note")).toBeVisible(); // Catalogue still independently offline.
+  expect(synthesisRequests).toBe(0);
   await page.keyboard.press("Escape");
   await expect(details).toBeFocused();
   await expect(page.getByRole("textbox", { name: "メッセージ", exact: true })).toBeEnabled();
@@ -73,26 +84,28 @@ test("a synthesis attempt that fails remains a visible warning on a narrow scree
   await expect(page.getByRole("textbox", { name: "メッセージ", exact: true })).toBeEnabled();
 });
 
-test("mobile missing-speech detail has a small readable backing without changing the desktop", async ({ page }) => {
+test("optional offline speech never moves the composer; the connection is visible in settings on both sizes", async ({ page }) => {
   await speechHealth(page, "unavailable");
-  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
-  const status = page.locator("#speech-status");
-  await expect(status).toHaveAttribute("data-speech-state", "unavailable");
-  await expect(status).toHaveCSS("background-color", "rgba(252, 249, 241, 0.72)");
-  await expect(page.locator("#speech-status-summary")).toHaveCSS("font-size", "13px");
-  await expect(status.locator(".speech-status-dot")).toBeHidden();
-  const box = await status.boundingBox();
-  expect(box).not.toBeNull();
-  expect(box!.width).toBeLessThan(160);
-  expect(box!.height).toBeLessThanOrEqual(36);
-  await expect(status).toBeInViewport();
-  await page.getByRole("button", { name: "音声出力の詳細", exact: true }).click();
-  await expect(page.locator("#speech-status-message")).toHaveText(CONNECTION_DETAIL);
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: "音声出力の詳細", exact: true })).toBeFocused();
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await expect(status).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 }]) {
+    await page.setViewportSize(viewport);
+    await expect(page.locator("#speech-status")).toHaveAttribute("data-speech-state", "unavailable");
+    await expect(page.locator("#speech-status")).toBeHidden();
+    const form = page.locator("#dialogue-form");
+    await expect(form).toBeInViewport();
+    const box = await form.boundingBox();
+    expect(viewport.height - box!.y - box!.height).toBeLessThan(26);
+    await page.locator("#settings-open").click();
+    if (viewport.width === 390) {
+      await expect(page.locator("#settings-summary-voice")).toHaveText("読み上げ未接続");
+    }
+    await page.getByRole("tab", { name: "音声", exact: true }).click();
+    await expect(page.locator("#speech-status-message")).toBeVisible();
+    await expect(page.locator("#speech-status-message")).toHaveText(CONNECTION_DETAIL);
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#settings-open")).toBeFocused();
+    expect(await form.boundingBox()).toEqual(box);
+  }
 });
 
 test("blocked autoplay stays visible, manual replay works, and completion is quiet", async ({ page }) => {
@@ -148,7 +161,7 @@ test("an explicit replay failure does not become a quiet unavailable state", asy
   await expect(status).not.toHaveAttribute("data-speech-reason", "autoplay-blocked");
   await expect(status).toBeVisible();
   await expect(page.locator("#speech-status-summary")).toHaveText("再生できません・文字で会話できます");
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
 });
 
 function silentWav(): Buffer {

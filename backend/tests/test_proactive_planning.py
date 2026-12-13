@@ -2,18 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import httpx2
 import pytest
 
-from app.config import Settings
+from app.config import ConfigurationError, Settings
 from app.conversation import ConversationMessage
 from app.core_auth import DESKTOP_PROACTIVE_CAPABILITY, CoreCredentials
 from app.core_speech_lease import CORE_SPEECH_ACTIVITY_PATH
-from app.living_policy import ProactiveClaim, ProactiveOptions, ProactivePolicy
+from app.living_policy import (
+    ProactiveClaim,
+    ProactiveObserved,
+    ProactiveOptions,
+    ProactivePolicy,
+    initiative_topic_candidate,
+)
 from app.longitudinal_memory import MemoryTimeline
 from app.main import create_app
 from app.persistent_memory import PersistentMemoryStore
@@ -30,6 +39,7 @@ from app.proactive_planner import (
 
 SESSION = "synthetic-initiative-a"
 OTHER = "synthetic-initiative-b"
+DESKTOP = "desk-" + "f" * 32
 QUESTION = "灯籠模型、昨日で一区切りだね。"
 OPTIONS = ProactiveOptions(enabled=True, model_planning=True, speak=True, local_minute=720)
 ACTIVE_PROJECT = MemoryTimeline(horizon="ongoing", topic="灯籠模型")
@@ -76,7 +86,7 @@ class TestPlannerFixture:
 
 
 def _fixture(*, blocked=False, action="speak", index=0, intent="plan_next_step", preview=None,
-             spoken_line=GENERATED_LINE):
+             spoken_line=GENERATED_LINE, cooldown_seconds=0):
     store = PersistentMemoryStore(":memory:")
     project, _ = store.create("灯籠模型の次は照明を決める。", facet="project", timeline=ACTIVE_PROJECT)
     planner = TestPlannerFixture(
@@ -84,16 +94,16 @@ def _fixture(*, blocked=False, action="speak", index=0, intent="plan_next_step",
         blocked=blocked,
     )
     budget = RecordingBudget()
-    policy = ProactivePolicy(cooldown_seconds=0, planner=planner, budget=budget)
+    policy = ProactivePolicy(cooldown_seconds=cooldown_seconds, planner=planner, budget=budget)
     return store, project, planner, budget, policy
 
 
 def _begin(policy, *items, opts=OPTIONS, message=QUESTION, reply="ここまで一緒に作ってきたね。",
-           scene="general", **kwargs):
-    proposal = policy.decide(opts, message, scene, items, turns=2, session_id=SESSION,
+           scene="general", session_id=SESSION, **kwargs):
+    proposal = policy.decide(opts, message, scene, items, turns=2, session_id=session_id,
                              reply=reply, has_image=False, **kwargs)
     assert proposal.action == "pending" and proposal.plan_offer
-    return ProactiveClaim(offer=proposal.plan_offer, session_id=SESSION, options=opts)
+    return ProactiveClaim(offer=proposal.plan_offer, session_id=session_id, options=opts)
 
 
 def test_consent_is_confirmed_after_commit_and_delivery_is_rechecked_after_synthesis():
@@ -238,6 +248,112 @@ def test_prepare_is_a_manual_draft_not_a_generated_question_or_voice(action, exp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("legacy_action", "can_display"), [("prepare", True), ("show", False)])
+def test_undeliverable_desktop_choice_never_allocates_offer_or_cooldown(legacy_action, can_display):
+    async def run():
+        store, item, planner, budget, policy = _fixture(action=legacy_action, cooldown_seconds=45 * 60)
+        try:
+            options = OPTIONS.model_copy(update={"display": can_display, "speak": not can_display})
+            request = _begin(policy, item, opts=options, session_id=DESKTOP, now=100)
+            assert policy.poll(request, store, now=101).reason == "model_pending"
+            await asyncio.wait_for(planner.entered.wait(), 1)
+            unsupported = policy.poll(request, store, now=102)
+            assert (unsupported.action, unsupported.reason) == ("wait", "model_not_deliverable")
+            assert not (unsupported.plan_offer or unsupported.display_offer or unsupported.speech_offer)
+            assert planner.inputs[0].surface == "desktop"
+            assert planner.inputs[0].allow_display is can_display
+            assert planner.inputs[0].allow_voice is (not can_display)
+
+            planner.choice = InitiativeChoice(action="show", intent="plan_next_step", index=0)
+            planner.entered.clear()
+            display = OPTIONS.model_copy(update={"display": True, "speak": False})
+            retry = _begin(policy, item, opts=display, session_id=DESKTOP, now=103)
+            assert policy.poll(retry, store, now=104).reason == "model_pending"
+            await asyncio.wait_for(planner.entered.wait(), 1)
+            offer = policy.poll(retry, store, now=105)
+            assert offer.action == "suggest" and offer.display_offer and not offer.speech_offer
+            claim = retry.model_copy(update={"offer": offer.display_offer})
+            shown = policy.present(claim, store, now=106)
+            assert shown is not None and shown.presentation == "visible" and shown.label == "灯籠模型"
+            assert shown.preview and grounded_preview(shown.preview, shown.label) == shown.preview
+            assert policy.present(claim, store, now=107) is None
+            assert len(budget.reserved) == len(planner.inputs) == 2
+        finally:
+            await policy.aclose()
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_initiative_worker_deadline_returns_wait_without_retries(monkeypatch):
+    monkeypatch.setattr("app.living_policy._MODEL_TIMEOUT_SECONDS", 0.05)
+
+    async def run():
+        store, item, planner, budget, policy = _fixture(blocked=True)
+        try:
+            display = OPTIONS.model_copy(update={"display": True, "speak": False})
+            request = _begin(policy, item, opts=display, session_id=DESKTOP)
+            assert policy.poll(request, store).reason == "model_pending"
+            await asyncio.wait_for(planner.entered.wait(), 1)
+            await asyncio.wait_for(planner.cancelled.wait(), 1)
+            outcome = policy.poll(request, store)
+            assert (outcome.action, outcome.reason) == ("wait", "model_timeout")
+            assert not (outcome.plan_offer or outcome.display_offer or outcome.speech_offer)
+            assert policy.poll(request, store).reason == "stale"
+            assert len(budget.reserved) == len(planner.inputs) == 1
+        finally:
+            await policy.aclose()
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_initiative_topic_candidate_carries_forward_a_named_project_without_inventing_its_color():
+    store = PersistentMemoryStore(":memory:")
+    try:
+        project, _ = store.create(
+            "布の気球は生地を仮留めした。", facet="project",
+            timeline=MemoryTimeline(horizon="ongoing", topic="布の気球", scope="general"),
+        )
+        unrelated, _ = store.create(
+            "紙の天文盤は説明を直す。", facet="goal",
+            timeline=MemoryTimeline(horizon="ongoing", topic="紙の天文盤"),
+        )
+        current = "布の気球は色を決めずに、次の一歩へ進む。"
+        assert initiative_topic_candidate(current, "general", (unrelated, project)) == (project,)
+        assert initiative_topic_candidate(current, "consultation", (unrelated, project)) == ()
+        assert "色" not in project.content
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("message", "extra_topic"), [
+    ("「布の気球」について次の一歩へ進む。", None),
+    ("布の気球は何色だっけ？", None),
+    ("布の気球の次の一歩へ進むのは2026年9月1日の話だよ。", None),
+    ("ところで、布の気球の次の一歩へ進む。", None),
+    ("布の気球と紙の天文盤の次の一歩へ進む。", "紙の天文盤"),
+    ("布の気球の次の一歩へ進む。", "布の気球"),
+])
+def test_initiative_topic_candidate_abstains_for_quotes_history_or_ambiguity(message, extra_topic):
+    store = PersistentMemoryStore(":memory:")
+    try:
+        project, _ = store.create(
+            "布の気球は生地を仮留めした。", facet="project",
+            timeline=MemoryTimeline(horizon="ongoing", topic="布の気球"),
+        )
+        candidates = (project,)
+        if extra_topic:
+            other, _ = store.create(
+                "次の試作で形を確かめる。", facet="goal",
+                timeline=MemoryTimeline(horizon="ongoing", topic=extra_topic),
+            )
+            candidates += (other,)
+        assert initiative_topic_candidate(message, "general", candidates) == ()
+    finally:
+        store.close()
+
+
 def test_consultation_respects_direct_request_to_speak_but_not_quotation_or_negation():
     async def run():
         store, item, planner, budget, policy = _fixture()
@@ -323,8 +439,118 @@ def test_persistent_budget_limits_retries_after_restart(tmp_path: Path):
         InitiativeBudget(":memory:", "gpt-6.2-sol")
 
 
-def test_openai_adapter_sends_one_fixed_scope_strict_schema_without_secrets():
+def test_background_waits_spend_decision_budget_but_do_not_use_offer_cooldown(tmp_path: Path):
+    async def run():
+        start = datetime(2026, 12, 5, 9, tzinfo=UTC)
+        t = 0
+        model = "gpt-6.2-sol"
+        planner = TestPlannerFixture(InitiativeChoice(action="wait", intent=None, index=None))
+        options = OPTIONS.model_copy(update={"everyday": True})
+        with closing(PersistentMemoryStore.in_memory()) as store:
+            budget = InitiativeBudget(str(tmp_path / "separate-decision.sqlite"), model,
+                                      clock=lambda: start + timedelta(seconds=t))
+            policy = ProactivePolicy(planner=planner, budget=budget)
+            try:
+                # Ten real reservations within 20 minutes. No wait consumes the visible-offer window.
+                for index in range(10):
+                    t = 90 * index
+                    request = _begin(policy, opts=options, now=t)
+                    assert policy.poll(request, store, now=t).action == "pending"
+                    await asyncio.sleep(0)
+                    assert policy.poll(request, store, now=t + 1).reason == "model_wait"
+                    if index == 0:
+                        too_soon = _begin(policy, opts=options, now=t + 2)
+                        assert policy.poll(too_soon, store, now=t + 2).reason == "model_unavailable"
+                        assert len(planner.inputs) == 1
+                assert len(planner.inputs) == 10
+                t = 900
+                line = "こうしてゆっくり話せるのも、なんだかいいね。"
+                planner.choice = InitiativeChoice(action="show", intent="continue_topic", index=None, spoken_line=line)
+                request = _begin(policy, opts=options, now=t)
+                assert policy.poll(request, store, now=t).action == "pending"
+                await asyncio.sleep(0)
+                offered = policy.poll(request, store, now=t + 1)
+                assert offered.display_offer is not None and offered.verify_display
+                display = request.model_copy(update={"offer": offered.display_offer})
+                assert policy.present(display, store, now=t + 2).preview == line
+                receipt = policy.observe(
+                    ProactiveObserved(**display.model_dump(), modality="display"), store, now=t + 3,
+                )
+                assert receipt and receipt.event and receipt.event.text == line
+
+                t = 990  # The budget is ready again but actual presentations remain spaced.
+                denied = policy.decide(options, QUESTION, "general", (), turns=2, session_id=SESSION,
+                                       reply="そうだね。", has_image=False, now=t)
+                assert denied.reason == "cooldown" and len(planner.inputs) == 11
+                t = 2104
+                assert _begin(policy, opts=options, now=t).offer
+            finally:
+                await policy.aclose()
+
+    asyncio.run(run())
+
+
+def test_daily_capacity_rolls_over_at_utc_midnight_without_resetting_start_gap(tmp_path: Path):
+    now = datetime(2026, 12, 4, 23, 59, 30, tzinfo=UTC)
+    model = "gpt-6-luna"
+    options = {"max_calls": 2, "max_usd": 4.0, "min_interval_seconds": 90, "clock": lambda: now}
+    path = str(tmp_path / "daily-rollover.sqlite")
+    with closing(InitiativeBudget(path, model, **options)) as budget:
+        assert budget.reserve(model, 100)
+    with closing(InitiativeBudget(path, model, **options)) as rebooted:
+        now += timedelta(seconds=31)
+        assert not rebooted.reserve(model, 100)
+        now += timedelta(seconds=59)
+        assert rebooted.reserve(model, 100)
+        now += timedelta(seconds=90)
+        assert rebooted.reserve(model, 100)
+        now += timedelta(seconds=90)
+        assert not rebooted.reserve(model, 100)
+        now += timedelta(days=1)
+        assert rebooted.reserve(model, 100)
+
+
+def test_usd_cap_cannot_be_bypassed_by_restart_or_concurrent_reservations(tmp_path: Path):
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    model = "gpt-6.2-sol"
+    options = {"max_calls": 64, "max_usd": .05, "min_interval_seconds": 90, "clock": lambda: now}
+    path = str(tmp_path / "funds.sqlite")
+    with closing(InitiativeBudget(path, model, **options)) as first, closing(
+        InitiativeBudget(path, model, **options),
+    ) as peer, ThreadPoolExecutor(max_workers=8) as pool:
+        assert sum(pool.map(lambda budget: budget.reserve(model, 100), [first, peer] * 4)) == 1
+        now += timedelta(seconds=90)
+        assert not first.reserve(model, 100)
+    with closing(InitiativeBudget(path, model, **options)) as rebooted:
+        assert not rebooted.reserve(model, 100)
+        now += timedelta(days=1)
+        assert rebooted.reserve(model, 100)
+
+
+@pytest.mark.parametrize(("key", "invalid"), [
+    ("PROACTIVE_DAILY_CALLS", "257"),
+    ("PROACTIVE_DAILY_CALLS", "2.5"),
+    ("PROACTIVE_DAILY_USD", "nan"),
+    ("PROACTIVE_DAILY_USD", "20.01"),
+    ("PROACTIVE_MIN_INTERVAL_SECONDS", "0"),
+    ("PROACTIVE_MIN_INTERVAL_SECONDS", "90.1"),
+])
+def test_env_validates_proactive_limits_and_defaults(monkeypatch, key, invalid):
+    for name in ("PROACTIVE_DAILY_CALLS", "PROACTIVE_DAILY_USD", "PROACTIVE_MIN_INTERVAL_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    default = Settings.from_env()
+    assert (default.proactive_daily_calls, default.proactive_daily_usd, default.proactive_min_interval_seconds) == (
+        64, 4.0, 90,
+    )
+    monkeypatch.setenv(key, invalid)
+    with pytest.raises(ConfigurationError, match=key):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("voice_eligible", [False, True])
+def test_openai_adapter_sends_one_fixed_scope_strict_schema_without_secrets(voice_eligible):
     seen = []
+    spoken_line = "よかったら、灯籠の次の一歩を一緒に考えようか？"
 
     def fake_openai(request):
         seen.append(request.url.path)
@@ -334,18 +560,24 @@ def test_openai_adapter_sends_one_fixed_scope_strict_schema_without_secrets():
         body = json.loads(request.content)
         fields = body["text"]["format"]
         assert fields["strict"] and fields["schema"]["additionalProperties"] is False
-        assert set(fields["schema"]["required"]) == {"action", "intent", "index", "preview", "spoken_line"}
-        assert body["store"] is False and body["max_output_tokens"] == 256
+        expected_fields = {"action", "intent", "index"} | ({"spoken_line"} if voice_eligible else set())
+        assert set(fields["schema"]["required"]) == set(fields["schema"]["properties"]) == expected_fields
+        assert body["store"] is False and body["max_output_tokens"] == (256 if voice_eligible else 96)
         assert "tools" not in body and "previous_response_id" not in body
         requester = json.loads(body["input"])
+        assert requester["delivery"] == {"surface": "desktop", "display": True, "voice": voice_eligible}
         assert requester["evidence"] == [{"index": 0, "facet": "project", "topic": "灯籠", "content": "色を決める。"}]
+        choice = (
+            {"action": "speak", "intent": "plan_next_step", "index": 0, "spoken_line": spoken_line}
+            if voice_eligible else {"action": "wait", "intent": None, "index": None}
+        )
         return httpx2.Response(200, json={
             "id": "resp_synthetic", "object": "response", "model": "gpt-6-luna",
             "created_at": 0, "status": "completed",
             "output": [{
                 "id": "msg_synthetic", "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "annotations": [],
-                             "text": '{"action":"wait","intent":null,"index":null,"preview":null,"spoken_line":null}'}],
+                             "text": json.dumps(choice, ensure_ascii=False)}],
             }],
             "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
                       "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}},
@@ -357,10 +589,15 @@ def test_openai_adapter_sends_one_fixed_scope_strict_schema_without_secrets():
             openai_project_id="proj_yourFixture",
         ), "gpt-6-luna", transport=httpx2.MockTransport(fake_openai))
         try:
-            context = InitiativeInput("casual", "見ていた灯籠", QUESTION, "あとでいいよ。",
-                                      (InitiativeSource("project", "灯籠", "色を決める。"),))
+            context = InitiativeInput(
+                "casual", "見ていた灯籠", QUESTION, "あとでいいよ。",
+                (InitiativeSource("project", "灯籠", "色を決める。"),),
+                surface="desktop", allow_display=True, allow_voice=voice_eligible,
+            )
             result = await adapter.choose(context, "synthetic-round")
-            assert result.choice and result.choice.action == "wait"
+            assert result.choice and result.choice.action == ("speak" if voice_eligible else "wait")
+            if voice_eligible:
+                assert result.choice.spoken_line == spoken_line
             assert result.usage and result.usage.input_tokens == 100 and result.usage.calls == 1
             denied = await adapter.choose(
                 replace(context, committed_reply="Bearer " + "exampleonly" * 3), "synthetic-sensitive",
@@ -447,6 +684,41 @@ def test_real_routes_confirm_opt_in_after_turn_and_invalidate_after_another_clie
             })
             assert new_turn.status_code == 200
             assert (await client.post("/api/proactive/delivery", json=body)).status_code == 409
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_unavailable_visual_does_not_dispatch_a_remembered_topic(stream):
+    async def run():
+        store, item, planner, budget, policy = _fixture()
+        app = create_app(
+            Settings(memory_db_path=":memory:"), persistent_memory_store=store, injected_proactive_policy=policy,
+        )
+        endpoint = "/api/dialogue/stream" if stream else "/api/dialogue"
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            async def turn(message, **fields):
+                result = await client.post(endpoint, json={"session_id": SESSION, "message": message, **fields})
+                assert result.is_success
+                if not stream:
+                    return result.json()
+                return json.loads(result.text.strip().splitlines()[-1])["response"]
+
+            await turn("灯籠模型の照明を考えたい。")
+            options = OPTIONS.model_dump(mode="json")
+            unavailable = await turn(QUESTION, proactive=options, unavailable_visual_reference=True)
+            assert item.id in {ref["id"] for ref in unavailable["ai_context"]["memory_refs"]}
+            assert unavailable["proactive"]["action"] == "wait"
+            assert unavailable["proactive"]["reason"] == "quiet"
+            assert unavailable["proactive"].get("plan_offer") is None
+            assert unavailable["proactive"].get("speech_offer") is None
+            assert not (budget.reserved or planner.inputs)
+
+            text_only = await turn(QUESTION, proactive=options)
+            assert text_only["proactive"]["action"] == "pending"
+            assert text_only["proactive"]["plan_offer"]
 
     asyncio.run(run())
 

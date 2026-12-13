@@ -13,6 +13,9 @@ import type {
   DialogueProviderName,
   DialogueResponse,
   DialogueStreamEvent,
+  DialogueTiming,
+  LearningConsents,
+  LearningConsentUpdate,
   MemoryCandidate,
   MemoryWriteOptions,
   PersistentMemoryClearResponse,
@@ -29,6 +32,10 @@ import { isPerformancePlan } from "../types/character";
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+const LEGACY_TIMING: DialogueTiming = { total_ms: 90_000, idle_ms: 30_000 };
+const STREAM_CONNECT_MS = 10_000;
+const TRANSPORT_GRACE_MS = 5_000;
+
 export class DialogueApiError extends Error {
   public constructor(
     message: string,
@@ -42,10 +49,12 @@ export class DialogueApiError extends Error {
 }
 
 export class DialogueClient {
+  private timing: { provider: DialogueProviderName; value: DialogueTiming } | undefined;
+
   public constructor(
     private readonly fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
     private readonly baseUrl = "/api",
-    private readonly timeoutMs = 35_000,
+    private readonly timeoutMs?: number,
   ) {}
 
   public async getHealth(signal?: AbortSignal): Promise<DialogueHealth> {
@@ -53,7 +62,64 @@ export class DialogueClient {
     if (!isDialogueHealth(payload)) {
       throw new DialogueApiError("Backendから不正な接続情報が返りました。");
     }
+    const timing = parseDialogueTiming(payload.dialogue_timing);
+    this.timing = timing && { provider: payload.provider, value: timing };
+    if (!timing && payload.dialogue_timing !== undefined) {
+      const health = { ...payload };
+      delete health.dialogue_timing;
+      return health;
+    }
     return payload;
+  }
+
+  private timingFor(options?: DialogueOptions): DialogueTiming {
+    return this.timing && (!options?.expected_provider || this.timing.provider === options.expected_provider)
+      ? this.timing.value : LEGACY_TIMING;
+  }
+
+  public async getLearningConsents(signal?: AbortSignal): Promise<LearningConsents> {
+    return parseLearningConsents(await this.request("/learning-consents", { method: "GET" }, signal, 5_000));
+  }
+
+  public async updateLearningConsent(change: LearningConsentUpdate, signal?: AbortSignal): Promise<LearningConsents> {
+    return parseLearningConsents(await this.request("/learning-consents", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    }, signal, 5_000));
+  }
+
+  public async getSemanticMemoryStatus(sessionId: string): Promise<{ status: string; saved: number }> {
+    return this.getLearningStatus(sessionId, "semantic-memory");
+  }
+
+  public async getLearningStatus(
+    sessionId: string, lane: "semantic-memory" | "semantic-adaptation",
+  ): Promise<{ status: string; saved: number }> {
+    const payload = await this.request(
+      `/dialogue/sessions/${encodeURIComponent(sessionId)}/${lane}`,
+      { method: "GET" }, undefined, 5_000,
+    );
+    if (!isRecord(payload) || typeof payload["status"] !== "string" ||
+        typeof payload["saved"] !== "number" || !Number.isInteger(payload["saved"]) || payload["saved"] < 0) {
+      throw new DialogueApiError("記憶整理の状態を確認できませんでした。");
+    }
+    return { status: payload["status"], saved: payload["saved"] };
+  }
+
+  public async stopSemanticMemory(sessionId: string, sharedTarget?: string): Promise<void> {
+    const scope = sharedTarget ? `?shared_learning_target=${encodeURIComponent(sharedTarget)}` : "";
+    await this.request(
+      `/dialogue/sessions/${encodeURIComponent(sessionId)}/semantic-memory${scope}`,
+      { method: "DELETE", keepalive: true }, undefined, 5_000,
+    );
+  }
+
+  public async stopLearning(sessionId: string, lane: "semantic-memory" | "semantic-adaptation"): Promise<void> {
+    await this.request(
+      `/dialogue/sessions/${encodeURIComponent(sessionId)}/${lane}`,
+      { method: "DELETE", keepalive: true }, undefined, 5_000,
+    );
   }
 
   public async sendMessage(
@@ -71,7 +137,7 @@ export class DialogueClient {
         body: this.dialogueBody(message, sessionId, responseStyle, options),
       },
       signal,
-      this.timeoutMs,
+      this.timeoutMs ?? this.timingFor(options).total_ms + TRANSPORT_GRACE_MS,
     );
     if (!isDialogueResponse(payload)) {
       throw new DialogueApiError("Backendから不正な応答が返りました。");
@@ -92,12 +158,29 @@ export class DialogueClient {
   ): Promise<DialogueResponse> {
     const controller = new AbortController();
     const abortFromParent = (): void => controller.abort(signal?.reason);
-    signal?.addEventListener("abort", abortFromParent, { once: true });
-    const timeout = globalThis.setTimeout(() => controller.abort(new Error("timeout")), this.timeoutMs);
-    const supportsRate = Boolean(onSpeechCadence && options?.adaptive_context === true);
+    if (signal?.aborted) abortFromParent();
+    else signal?.addEventListener("abort", abortFromParent, { once: true });
+    const startedAt = performance.now();
+    let timing = this.timingFor(options);
+    const totalMs = (): number => this.timeoutMs ?? timing.total_ms + TRANSPORT_GRACE_MS;
+    const timeOut = (message: string): void => {
+      controller.abort(new DialogueApiError(message, 504, "client_timeout"));
+    };
+    const totalTimeout = () => timeOut("応答を完了できる時間を超えました。");
+    let totalTimer = globalThis.setTimeout(totalTimeout, totalMs());
+    const connectTimer = globalThis.setTimeout(
+      () => timeOut("Backendとの通信を開始できませんでした。"), Math.min(STREAM_CONNECT_MS, totalMs()),
+    );
+    let progressTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let ended = false;
+    const useLearnedBehavior = options?.use_persistent_memory !== false &&
+      (options?.auto_learn_adaptation === true || options?.auto_learn_behavior === true);
+    const supportsRate = Boolean(onSpeechCadence && (options?.adaptive_context === true || useLearnedBehavior));
     const supportsStagePolicy = Boolean(onTurnStagePolicy && options?.adaptive_context === true);
 
     try {
+      controller.signal.throwIfAborted();
       const response = await this.fetchImpl(`${this.baseUrl}/dialogue/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/x-ndjson", ...expectedProviderHeader(options) },
@@ -109,15 +192,29 @@ export class DialogueClient {
         }),
         signal: controller.signal,
       });
+      globalThis.clearTimeout(connectTimer);
+      controller.signal.throwIfAborted();
       if (!response.ok) {
         const payload: unknown = await response.json().catch(() => null);
+        controller.signal.throwIfAborted();
         throw createApiError(response.status, payload);
+      }
+      const currentTiming = parseDialogueTimingHeader(response.headers.get("X-Adaptive-Dialogue-Timing"));
+      if (currentTiming) {
+        // A restart may change the configured limit without changing provider.
+        // Use the current server's offer, measured from send (not from the headers).
+        timing = currentTiming;
+        globalThis.clearTimeout(totalTimer);
+        const remaining = totalMs() - (performance.now() - startedAt);
+        if (remaining <= 0) totalTimeout();
+        else totalTimer = globalThis.setTimeout(totalTimeout, remaining);
+        controller.signal.throwIfAborted();
       }
       if (!response.body) {
         throw new DialogueApiError("BackendがStreaming応答を開始できませんでした。", 502, "stream_unavailable");
       }
 
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let started = false;
@@ -126,6 +223,7 @@ export class DialogueClient {
       let policyReceived = false;
       let completed: DialogueResponse | null = null;
       const acceptEvent = (event: DialogueStreamEvent | null): void => {
+        controller.signal.throwIfAborted();
         if (!event) return;
         if (event.type === "start") {
           if (started || completed) throw invalidStreamError();
@@ -149,6 +247,14 @@ export class DialogueClient {
           return;
         }
         if (event.type === "text_delta") {
+          if (event.delta.trim()) {
+            // A receipt, stage cue, raw bytes or whitespace don't show that the
+            // model is making progress. Before first text, allow the full cold budget.
+            if (progressTimer !== undefined) globalThis.clearTimeout(progressTimer);
+            progressTimer = globalThis.setTimeout(
+              () => timeOut("応答の受信が途中で止まりました。"), timing.idle_ms,
+            );
+          }
           textStarted = true;
           onTextDelta(event.delta);
         }
@@ -157,6 +263,8 @@ export class DialogueClient {
       };
       while (true) {
         const chunk = await reader.read();
+        ended = chunk.done;
+        controller.signal.throwIfAborted();
         buffer += decoder.decode(chunk.value, { stream: !chunk.done });
         if (buffer.length > 64_000) {
           throw new DialogueApiError("BackendのStreaming応答が上限を超えました。", 502, "stream_too_large");
@@ -166,7 +274,7 @@ export class DialogueClient {
         for (const line of lines) {
           acceptEvent(parseDialogueStreamEvent(line));
         }
-        if (chunk.done) break;
+        if (chunk.done || completed) break;
       }
       acceptEvent(parseDialogueStreamEvent(buffer));
       if (!completed) {
@@ -178,15 +286,19 @@ export class DialogueClient {
       }
       return validateDialogueExtras(completed);
     } catch (error: unknown) {
-      if (error instanceof DialogueApiError) throw error;
-      if (controller.signal.aborted && !signal?.aborted) {
-        throw new DialogueApiError("Backendの応答が時間内に返りませんでした。", 504, "client_timeout");
-      }
       if (signal?.aborted) throw error;
+      if (controller.signal.reason instanceof DialogueApiError) throw controller.signal.reason;
+      if (error instanceof DialogueApiError) throw error;
       throw new DialogueApiError("Backendへ接続できませんでした。起動状態を確認してください。", null, "backend_connection_lost");
     } finally {
-      globalThis.clearTimeout(timeout);
+      globalThis.clearTimeout(totalTimer);
+      globalThis.clearTimeout(connectTimer);
+      if (progressTimer !== undefined) globalThis.clearTimeout(progressTimer);
       signal?.removeEventListener("abort", abortFromParent);
+      if (reader) {
+        if (!ended) void reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
     }
   }
 
@@ -256,9 +368,12 @@ export class DialogueClient {
     return this.mutateMemory(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", content, signal, options);
   }
 
-  public async deleteMemory(memoryId: string, signal?: AbortSignal): Promise<PersistentMemoryDeleteResponse> {
+  public async deleteMemory(
+    memoryId: string, signal?: AbortSignal, expectedRevision?: number,
+  ): Promise<PersistentMemoryDeleteResponse> {
+    const version = expectedRevision === undefined ? "" : `?expected_revision=${expectedRevision}`;
     const payload = await this.request(
-      `/memories/${encodeURIComponent(memoryId)}`,
+      `/memories/${encodeURIComponent(memoryId)}${version}`,
       { method: "DELETE" },
       signal,
       5_000,
@@ -319,12 +434,15 @@ export class DialogueClient {
   ): Promise<unknown> {
     const controller = new AbortController();
     const abortFromParent = (): void => controller.abort(parentSignal?.reason);
-    parentSignal?.addEventListener("abort", abortFromParent, { once: true });
+    if (parentSignal?.aborted) abortFromParent();
+    else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
     const timeout = globalThis.setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
 
     try {
+      controller.signal.throwIfAborted();
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
       const payload: unknown = await response.json().catch(() => null);
+      controller.signal.throwIfAborted();
       if (!response.ok) throw createApiError(response.status, payload);
       return payload;
     } catch (error: unknown) {
@@ -383,6 +501,19 @@ function isDialogueHealth(value: unknown): value is DialogueHealth {
     typeof value["persistent_memory_count"] === "number" &&
     isCharacterProfile(value["character"])
   );
+}
+
+function parseDialogueTiming(value: unknown): DialogueTiming | undefined {
+  if (!isRecord(value)) return undefined;
+  const { total_ms: total, idle_ms: idle } = value;
+  return isNumberInRange(total, 1_000, 270_000) && Number.isInteger(total)
+    && isNumberInRange(idle, 1_000, Math.min(total, 45_000)) && Number.isInteger(idle)
+    ? { total_ms: total, idle_ms: idle } : undefined;
+}
+
+function parseDialogueTimingHeader(value: string | null): DialogueTiming | undefined {
+  const parts = value?.match(/^([0-9]{1,6}),([0-9]{1,6})$/u);
+  return parts ? parseDialogueTiming({ total_ms: Number(parts[1]), idle_ms: Number(parts[2]) }) : undefined;
 }
 
 function isCharacterProfile(value: unknown): value is CharacterProfile {
@@ -450,7 +581,9 @@ function isDialogueResponse(value: unknown): value is DialogueResponse {
     typeof value["memory_max_turns"] === "number" &&
     typeof value["session_summary_available"] === "boolean" &&
     typeof value["relevant_memory_count"] === "number" &&
-    (value["saved_memory"] === null || isPersistentMemoryItem(value["saved_memory"]))
+    (value["saved_memory"] === null || isPersistentMemoryItem(value["saved_memory"])) &&
+    (value["learning_notice"] == null ||
+      typeof value["learning_notice"] === "string" && value["learning_notice"].length <= 500)
   );
 }
 
@@ -609,6 +742,19 @@ function isDialogueCancellationResponse(value: unknown): value is DialogueCancel
   );
 }
 
+function isAutomaticEvidence(value: unknown): boolean {
+  if (value == null) return true;
+  if (!isRecord(value) || typeof value["origin"] !== "string" || !Array.isArray(value["signals"])) return false;
+  // Owner edits invalidate quotations, but retain the visual boundary for future use.
+  if (value["origin"] === "owner_edit_protected") {
+    return value["decision_provenance"] === "local_visual_grounded" && value["signals"].length === 0;
+  }
+  return value["signals"].length >= 1 && value["signals"].length <= 3
+    && value["signals"].every((signal: unknown) => isRecord(signal)
+      && typeof signal["quote"] === "string" && signal["quote"].length > 0 && signal["quote"].length <= 180
+      && typeof signal["recorded_at"] === "string" && Number.isFinite(Date.parse(signal["recorded_at"])));
+}
+
 function isPersistentMemoryItem(value: unknown): value is PersistentMemoryItem {
   return (
     isRecord(value) &&
@@ -621,7 +767,8 @@ function isPersistentMemoryItem(value: unknown): value is PersistentMemoryItem {
     (value["kind"] === undefined || MEMORY_KINDS.some((kind) => value["kind"] === kind)) &&
     (value["facet"] === undefined || MEMORY_FACETS.some((facet) => value["facet"] === facet)) &&
     (value["enabled"] === undefined || typeof value["enabled"] === "boolean") &&
-    (value["revision"] === undefined || isRevision(value["revision"]))
+    (value["revision"] === undefined || isRevision(value["revision"])) &&
+    isAutomaticEvidence(value["automatic_evidence"])
   );
 }
 
@@ -665,4 +812,17 @@ function expectedProviderHeader(options?: DialogueOptions): Record<string, strin
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function parseLearningConsents(value: unknown): LearningConsents {
+  const isConsent = (grant: unknown): grant is LearningConsents["memory"] =>
+    isRecord(grant) && typeof grant["allowed"] === "boolean" && typeof grant["available"] === "boolean"
+    && (!grant["allowed"] || grant["available"]) && typeof grant["revision"] === "string"
+    && /^[a-f0-9]{32}$/u.test(grant["revision"]);
+  if (!isRecord(value) || !isConsent(value["memory"]) || !isConsent(value["adaptation"])) {
+    throw new DialogueApiError("学習に使う外部送信の許可を確認できませんでした。");
+  }
+  const shared = value["shared_experience_dialogue"];
+  return { memory: value["memory"], adaptation: value["adaptation"],
+    ...(isConsent(shared) ? { shared_experience_dialogue: shared } : {}) };
 }

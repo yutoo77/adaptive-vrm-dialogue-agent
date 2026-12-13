@@ -7,13 +7,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Scene = Literal["general", "casual", "consultation", "learning", "development"]
 Axis = Literal["wave", "motion", "frequency", "expression", "backchannel", "gaze", "detail"]
 Level = Literal["less", "normal", "more"]
-Origin = Literal["rules", "ollama", "experience_model", "behavior_hypothesis"]
+Origin = Literal["rules", "ollama", "experience_model", "behavior_hypothesis", "explicit_preference_auto"]
 PolicySource = Literal["default", "approved", "current", "conflict"]
 GuidanceFacet = Literal["explanation", "distance", "support", "cadence", "speech_rate"]
 GuidanceMode = Literal[
     "example_first", "concept_first", "small_steps", "friendly", "reserved", "listen_first", "compare_options",
     "unhurried", "brief_pause", "no_extra_pause", "slower_speech", "faster_speech", "normal_speech",
 ]
+PreferenceSlot = tuple[Scene, str]
 
 AXES: tuple[Axis, ...] = ("wave", "motion", "frequency", "expression", "backchannel", "gaze", "detail")
 GUIDANCE_FACETS: dict[GuidanceMode, GuidanceFacet] = {
@@ -46,6 +47,10 @@ class InteractionGuidance(BaseModel):
     @property
     def facet(self) -> GuidanceFacet:
         return GUIDANCE_FACETS[self.mode]
+
+
+def preference_slot(item: AdaptiveRule | InteractionGuidance) -> PreferenceSlot:
+    return item.scene, ("axis:" + item.axis if isinstance(item, AdaptiveRule) else "guidance:" + item.facet)
 
 
 class ApprovedAdaptation(BaseModel):

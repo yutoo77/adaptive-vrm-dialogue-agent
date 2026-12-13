@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CAMERA_SETTINGS } from "../types/character";
 import { CharacterController } from "./CharacterController";
 import { getCharacterStatePreset } from "./CharacterStatePresets";
-import { measureNeutralEyeHeight, resolveCameraFraming } from "./cameraFraming";
+import { deskAttention, measureNeutralEyeHeight, readerViewOffset, resolveCameraFraming } from "./cameraFraming";
 
 function createModel(eyes: readonly (number | null)[] = [1.42, 1.4], lookAtHeight: number | null = 1.41) {
   const scene = new Object3D();
@@ -65,21 +65,21 @@ describe("neutral eye-height measurement", () => {
 describe("dialogue framing", () => {
   const modelHeight = 1.558116872;
   const eyeHeight = 1.41408998;
-  const framing = (settings = DEFAULT_CAMERA_SETTINGS, companion = false, baseY = 0) =>
-    resolveCameraFraming(modelHeight, eyeHeight, baseY, settings, companion, 30);
+  const framing = (settings = DEFAULT_CAMERA_SETTINGS, aspect = 1.6, baseY = 0) =>
+    resolveCameraFraming(modelHeight, eyeHeight, baseY, settings, 30, aspect);
 
   it("puts the viewpoint at the neutral eyes while keeping the desk composition and distance", () => {
     const result = framing();
     expect(result.cameraY).toBe(eyeHeight);
-    expect(result.targetY).toBeCloseTo(modelHeight * 0.82);
-    expect(result.distance).toBeCloseTo(1.686341686);
+    expect(result.targetY).toBeCloseTo(modelHeight * 0.77);
+    expect(result.distance).toBeCloseTo(modelHeight * .62 / (2 * Math.tan(Math.PI / 12)));
     expect(result.cameraY).toBeGreaterThan(result.targetY);
   });
 
   it("scales the rest-eye anchor without coupling it to the avatar position slider", () => {
-    const result = framing({ ...DEFAULT_CAMERA_SETTINGS, scale: 1.25, modelOffset: 0.3 }, false, 0.1);
+    const result = framing({ ...DEFAULT_CAMERA_SETTINGS, scale: 1.25, modelOffset: 0.3 }, 1.6, 0.1);
     expect(result.cameraY).toBeCloseTo(0.1 + (eyeHeight - 0.1) * 1.25);
-    expect(result).toEqual(framing({ ...DEFAULT_CAMERA_SETTINGS, scale: 1.25 }, false, 0.1));
+    expect(result).toEqual(framing({ ...DEFAULT_CAMERA_SETTINGS, scale: 1.25 }, 1.6, 0.1));
   });
 
   it("keeps camera height, composition target and distance controls independent", () => {
@@ -90,13 +90,28 @@ describe("dialogue framing", () => {
     expect(result.distance).toBeCloseTo(original.distance * 1.1);
   });
 
-  it("preserves the legacy experience camera even when its settings are changed", () => {
-    const settings = { ...DEFAULT_CAMERA_SETTINGS, scale: 1.1, heightOffset: 0.03, lookAtOffset: -0.02, distance: 0.9 };
-    const result = framing(settings, true);
-    const targetY = modelHeight * 1.1 * 0.85 - 0.02 * modelHeight;
-    expect(result.targetY).toBeCloseTo(targetY);
-    expect(result.cameraY).toBeCloseTo(targetY + 0.03 * modelHeight);
-    expect(result.distance).toBeCloseTo(modelHeight * 1.1 * 0.44 / (2 * Math.tan(Math.PI / 12)) * 0.9);
+  it("fits the gesture horizontally on tall phones, without dropping the eye line", () => {
+    const desktop = framing();
+    const phone = framing(DEFAULT_CAMERA_SETTINGS, 390 / 844);
+    expect(phone.distance).toBeGreaterThan(desktop.distance);
+    expect(phone.cameraY).toBe(desktop.cameraY);
+    expect(phone.targetY).toBe(desktop.targetY);
+  });
+
+  it("keeps the same view when shelving material; only wide desktop inspection shifts the lens", () => {
+    expect(readerViewOffset(1440, 900, true)).toEqual(readerViewOffset(1440, 900, false));
+    expect(readerViewOffset(1440, 900, false).x).toBeCloseTo(1440 * .12);
+    expect(readerViewOffset(1440, 900, true, true)).toMatchObject({ x: -1440 * .29, y: 0 });
+    expect(readerViewOffset(390, 844, true, true)).toEqual(readerViewOffset(390, 844, false));
+    expect(readerViewOffset(390, 844, false).y).toBeGreaterThan(0);
+  });
+
+  it("looks from the projected eyes towards the visible document, not the viewport origin", () => {
+    const rect = { left: 100, top: 20, width: 1200, height: 800 };
+    const eyes = { x: .2, y: .5 };
+    expect(deskAttention(eyes, { clientX: 200, clientY: 650 }, rect)).toEqual({ x: -.35, y: -.25 });
+    expect(deskAttention(eyes, { clientX: 820, clientY: 220 }, rect)).toEqual({ x: 0, y: 0 });
+    expect(deskAttention(eyes, { clientX: 820, clientY: 220 }, { ...rect, width: 0 })).toBeNull();
   });
 });
 
@@ -120,6 +135,21 @@ describe("camera-centered dialogue gaze", () => {
     camera.position.y += 0.1;
     controller.update(1, stillMotion, noGesture);
     expect(target.position.y).toBeCloseTo(camera.position.y);
+  });
+
+  it("looks down and right at a permitted target even while thinking, then recentres", () => {
+    const { controller, target, camera, head } = attach();
+    controller.setState("thinking");
+    controller.setAmbientGaze(.1, -.23, true);
+    for (let i = 0; i < 60; i++) controller.update(1 / 60, stillMotion, noGesture);
+    expect(target.position.x).toBeGreaterThan(camera.position.x);
+    expect(target.position.y).toBeLessThan(camera.position.y);
+    controller.setAmbientGaze(0, 0);
+    controller.setState("idle");
+    for (let i = 0; i < 90; i++) controller.update(1 / 60, stillMotion, noGesture);
+    expect(target.position.x).toBeCloseTo(camera.position.x);
+    expect(target.position.y).toBeCloseTo(camera.position.y);
+    expect(head.rotation.x).toBeCloseTo(0);
   });
 
   it("retains thinking, pointer and ambient offsets and expressive head movement", () => {
@@ -162,7 +192,7 @@ describe("camera-centered dialogue gaze", () => {
     controller.setLipSyncWeight(0.6);
     controller.update(1, { ...stillMotion, blinkWeight: 0.8 }, noGesture);
     expect(setValue).toHaveBeenCalledWith("relaxed", expect.any(Number));
-    expect(setValue.mock.calls.find(([name]) => name === "relaxed")?.[1]).toBeGreaterThan(0.5);
+    expect(setValue.mock.calls.find(([name]) => name === "relaxed")?.[1]).toBeCloseTo(0.32, 2);
     expect(setValue.mock.calls.find(([name]) => name === "blink")?.[1]).toBeGreaterThan(0.7);
     expect(setValue.mock.calls.find(([name]) => name === "aa")?.[1]).toBeGreaterThan(0.5);
   });

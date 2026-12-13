@@ -62,6 +62,8 @@ from app.model_usage import ModelRun
 from app.persistent_memory import MemoryRevisionError, PersistentMemoryStore
 from app.personal_openai import OpenAIFailure
 from app.reflection_budget import ReflectionBudget, ReflectionReservation
+from app.semantic_memory import safe_semantic_turn
+from app.shared_decision_recall import is_local_visual_decision
 
 JobStatus = Literal["queued", "running", "ready", "cancelled", "failed"]
 JobCode = Literal[
@@ -76,6 +78,8 @@ _CORRECTION = re.compile(r"訂正|言い直|先ほどの.{0,18}(?:間違|違う)
 _SHARED = frozenset({"shared-image", "shared-object", "shared-image-selected", "shared-image-observed"})
 _MAX_AUTOMATIC_EXTERNAL_PER_SESSION = 2
 _DELIVERY_GRACE_SECONDS = 3
+_CLOSED_PRESENTATION_IDS = 16
+PresentationResult = Literal["recorded", "session_inactive", "turn_not_found", "turn_superseded", "tracking_stopped"]
 ReviewOutcome = Literal["not_requested", "no_new_approved", "completed", "budget", "timeout", "failed"]
 ExtractionOutput = ExperienceExtraction | ExperienceModelOutput | tuple[ExperienceDraft, ...]
 
@@ -196,6 +200,11 @@ class _Session:
     automatic_since: float | None = None
     latest_delivery_deadline: float = 0
     interrupted: bool = False
+    behavior_receipt: tuple[Scene, ExperiencePresentation] | None = None
+    behavior_external_proof: bool = False
+    behavior_policy_versions: tuple[MemoryDependency, ...] = ()
+    # Diagnostic only, in RAM: no old presentation or content remains usable.
+    closed_presentations: deque[str] = field(default_factory=lambda: deque(maxlen=_CLOSED_PRESENTATION_IDS))
 
 
 class ExperienceReflection:
@@ -265,6 +274,36 @@ class ExperienceReflection:
         self._touch(session_id, session)
         return session.generation
 
+    def pause_review(self, session_id: str) -> None:
+        """Stop the wider review window, without discarding the local behavior receipt."""
+        session = self._live(session_id)
+        if session is None:
+            return
+        self._clear_automatic_timer(session)
+        self._cancel(session.job)
+        session.job = None
+        session.closed_presentations.extend(turn.turn_id for turn in session.turns)
+        session.turns.clear()
+        session.latest_request = None
+        session.reviewed_signature = None
+        session.reviewed_sequence = session.turn_sequence
+        session.automatic_cue = None
+
+    def pause_semantic_behavior(self, session_id: str) -> None:
+        """Invalidate prior external eligibility without stopping automatic local learning."""
+        session = self._live(session_id)
+        if session is not None:
+            session.behavior_external_proof = False
+            session.behavior_policy_versions = ()
+        self.behavior.invalidate_semantic(session_id)
+
+    def pause_semantic_behavior_all(self) -> None:
+        """A standing consent change cannot inherit prior outbound evidence authority."""
+        for session in self._sessions.values():
+            session.behavior_external_proof = False
+            session.behavior_policy_versions = ()
+        self.behavior.invalidate_semantic_all()
+
     def record(
         self, session_id: str, request_id: str, message: str, scene: Scene, performed: tuple[str, ...] = (), *,
         generation: str, observed: tuple[str, ...] = (),
@@ -272,9 +311,43 @@ class ExperienceReflection:
         assistant_dependencies: tuple[MemoryDependency, ...] = (),
         purpose: DialoguePurpose | None = None, selected_speed_percent: int | None = None,
         selected_gap_ms: int | None = None, selected_policy: tuple[str, ...] = (),
+        allow_review: bool = True, allow_semantic_behavior: bool = False, allow_semantic_preferences: bool = False,
+        applied_policy_versions: tuple[MemoryDependency, ...] = (),
     ) -> bool:
         session = self._live(session_id)
         if session is None or generation != session.generation:
+            return False
+        safe = 2 <= len(message.strip()) <= 1000 and len(message) <= 1000 and safe_user_text(message)
+        presentation = ExperiencePresentation(
+            turn_id=request_id, generated_reply=bool(assistant_reply), selected=safe_selection(selected),
+            selected_speed_percent=selected_speed_percent, selected_gap_ms=selected_gap_ms,
+            selected_policy=safe_selected_policy(selected_policy),
+        )
+        auto = self.behavior.automatic(session_id)
+        external_behavior = allow_semantic_behavior and safe_semantic_turn(message)
+        # An opted-in local learner gets exactly one typed preceding receipt.
+        # No user or assistant text from a B-only turn enters a review window.
+        if auto and (session.behavior_receipt is None or session.behavior_receipt[1].turn_id != request_id):
+            self.behavior.observe(
+                session_id, request_id, message, assistant_reply if safe else None, session.behavior_receipt,
+                scene=scene, semantic_capture=external_behavior and session.behavior_external_proof,
+                semantic_preferences=allow_semantic_preferences and safe_semantic_turn(message),
+                previous_policies=session.behavior_policy_versions,
+            )
+            if session.behavior_receipt is not None:
+                session.closed_presentations.append(session.behavior_receipt[1].turn_id)
+            session.behavior_receipt = scene, presentation
+            session.behavior_external_proof = external_behavior
+            session.behavior_policy_versions = applied_policy_versions[:16] if external_behavior else ()
+        elif not auto:
+            if session.behavior_receipt is not None:
+                session.closed_presentations.append(session.behavior_receipt[1].turn_id)
+            session.behavior_receipt = None
+            session.behavior_external_proof = False
+            session.behavior_policy_versions = ()
+        if not allow_review:
+            self.pause_review(session_id)
+            self._touch(session_id, session)
             return False
         if request_id != session.latest_request and all(turn.turn_id != request_id for turn in session.turns):
             # Keep the latest committed ticket even for excluded turns, without retaining their text.
@@ -283,12 +356,13 @@ class ExperienceReflection:
                 if session.turns and session.turns[-1].turn_id == session.latest_request else None
             )
             session.latest_request = request_id
-            if 2 <= len(message.strip()) <= 1000 and len(message) <= 1000 and safe_user_text(message):
-                last = session.turns[-1] if preceding else None
+            last = session.turns[-1] if preceding else None
+            if not auto:
                 self.behavior.observe(
-                    session_id, request_id, message, assistant_reply,
-                    (last.scene, last.presentation) if last and last.presentation else None,
+                    session_id, request_id, message if safe else "", assistant_reply if safe else None,
+                    (last.scene, last.presentation) if last and last.presentation else None, scene=scene,
                 )
+            if safe:
                 observed = safe_tags(observed)
                 prior_observed = session.turns[-1].observed if session.turns else ()
                 if session.interrupted:
@@ -304,16 +378,14 @@ class ExperienceReflection:
                 )
                 if share_delivery and assistant_reply:
                     context = assistant_reply[:MAX_ASSISTANT_TURN_CHARS]
+                if len(session.turns) == MAX_TURNS:
+                    session.closed_presentations.append(session.turns[0].turn_id)
                 session.turns.append(ExperienceTurn(
                     turn_id=request_id, message=message, scene=scene,
                     performed=safe_tags(performed), observed=observed, assistant_reply=context,
                     assistant_dependencies=assistant_dependencies if share_delivery else (),
                     purpose=purpose, feedback=feedback, delivery_shareable=share_delivery,
-                    presentation=ExperiencePresentation(
-                        turn_id=request_id, generated_reply=bool(assistant_reply), selected=safe_selection(selected),
-                        observed=observed, state_changes=changes, selected_speed_percent=selected_speed_percent,
-                        selected_gap_ms=selected_gap_ms, selected_policy=safe_selected_policy(selected_policy),
-                    ),
+                    presentation=presentation.model_copy(update={"observed": observed, "state_changes": changes}),
                 ))
                 self._bound_turns(session)
                 session.turn_sequence += 1
@@ -331,15 +403,13 @@ class ExperienceReflection:
                 ):
                     session.automatic_cue = "shared_experience"
                 self._queue_automatic(session_id, session)
-            else:
-                self.behavior.observe(session_id, request_id, "", None, None)
         self._touch(session_id, session)
         return len(session.turns) >= 2
 
     @staticmethod
     def _bound_turns(session: _Session) -> None:
         while sum(len(turn.message) for turn in session.turns) > MAX_WINDOW_CHARS:
-            session.turns.popleft()
+            session.closed_presentations.append(session.turns.popleft().turn_id)
         assistant_chars = sum(len(turn.assistant_reply or "") for turn in session.turns)
         for index, turn in enumerate(session.turns):
             if assistant_chars <= MAX_ASSISTANT_WINDOW_CHARS:
@@ -356,9 +426,21 @@ class ExperienceReflection:
             self.behavior.interrupt(session_id)
 
     def report_presentation(self, session_id: str, request_id: str, report: PresentationReport) -> bool:
+        return self._receive_presentation(session_id, request_id, report) == "recorded"
+
+    def _receive_presentation(
+        self, session_id: str, request_id: str, report: PresentationReport,
+    ) -> PresentationResult:
         session = self._live(session_id)
         if session is None:
-            return False
+            return "session_inactive"
+        behavior_receipt = session.behavior_receipt
+        accepted_for_behavior = bool(
+            self.behavior.automatic(session_id) and behavior_receipt and behavior_receipt[1].turn_id == request_id
+        )
+        if accepted_for_behavior and behavior_receipt:
+            scene, observed = behavior_receipt
+            session.behavior_receipt = scene, observed.acknowledge(report)
         for index, turn in enumerate(session.turns):
             if turn.turn_id == request_id and turn.presentation is not None:
                 presentation = turn.presentation.acknowledge(report)
@@ -366,8 +448,14 @@ class ExperienceReflection:
                     session.turns[index] = turn.model_copy(update={"presentation": presentation})
                     if request_id == session.latest_request:
                         self._queue_automatic(session_id, session)
-                return True
-        return False
+                return "recorded"
+        if accepted_for_behavior:
+            return "recorded"
+        if behavior_receipt and behavior_receipt[1].turn_id == request_id:
+            return "tracking_stopped"
+        if request_id in session.closed_presentations:
+            return "turn_superseded"
+        return "turn_not_found"
 
     def enrich_events(self, session_id: str, request_id: str, tags: tuple[str, ...]) -> None:
         session = self._live(session_id)
@@ -570,6 +658,8 @@ class ExperienceReflection:
                 turns.append(row.model_copy(update={"feedback": feedback}))
             try:
                 rows = self._store.active() if request.use_memory else ()
+                if request.allow_external:
+                    rows = tuple(row for row in rows if not is_local_visual_decision(row))
                 if request.allow_external and self._retriever is not None:
                     job.discovery_versions = {
                         row.id: (row.revision, row.content_hash) for row in rows if safe_user_text(row.content)
@@ -917,8 +1007,9 @@ class ExperienceReflection:
 
         @router.post("/{request_id}/presentation", status_code=204)
         async def record_presentation(session_id: SessionId, request_id: TurnId, body: PresentationReport) -> Response:
-            if not self.report_presentation(session_id, request_id, body):
-                raise HTTPException(status_code=404, detail="experience_presentation_turn_not_found")
+            result = self._receive_presentation(session_id, request_id, body)
+            if result != "recorded":
+                raise HTTPException(status_code=404, detail=f"experience_presentation_{result}")
             return Response(status_code=204)
 
         @router.get("/{job_id}")

@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from typing import Literal
 from unicodedata import normalize
 
+from app.automatic_evidence import contains_sensitive_memory_text
 from app.longitudinal_memory import SHARED_DECISION_ATTRIBUTE, _label_key
 from app.persistent_memory import PersistentMemory
 from app.turn_brief import unquoted_text
@@ -15,7 +17,9 @@ _JST = timezone(timedelta(hours=9))
 _ABSOLUTE_DATE = r"(?:\d{4}-\d{2}-\d{2}|\d{4}年\s*\d{1,2}月\s*\d{1,2}日)"
 _PAST = rf"(?:一昨日|おととい|昨日|前回|この前|先日|以前|(?:前|先)に|{_ABSOLUTE_DATE})"
 _HISTORICAL = re.compile(_PAST)
-_CHOICE = re.compile(r"選んだ|選択|決めた|決め手|決定|決断|採用した|(?:どうして|なぜ).{0,14}にした")
+_CHOICE = re.compile(
+    r"選ん(?:だ|で)|選択|決めた|決め手|決定|決断|採用した|(?:どうして|なぜ).{0,14}(?:にした|そうした)"
+)
 _COMPARE = re.compile(r"どっち|どちら|比べ|比較|違い|どう違|と照らし")
 _ASK = re.compile(r"[?？]|思い出|教えて|何(?:だった|だっけ)|どうして|なぜ|確認したい|知りたい")
 _DEICTIC = re.compile(
@@ -69,6 +73,82 @@ def is_shared_decision(row: PersistentMemory) -> bool:
     )
 
 
+def is_owner_text_decision(row: PersistentMemory) -> bool:
+    """Records with certified ordinary owner-text origin, not shared or legacy visual material."""
+    return bool(
+        is_shared_decision(row) and row.automatic_evidence is not None
+        and row.automatic_evidence.decision_provenance == "consented_owner_text"
+    )
+
+
+def is_local_visual_decision(row: PersistentMemory) -> bool:
+    return bool(
+        row.automatic_evidence is not None
+        and row.automatic_evidence.decision_provenance == "local_visual_grounded"
+    )
+
+
+VisualEpisodeRecall = Literal["local", "blocked", "allowed"]
+
+
+def is_outbound_visual_episode(row: PersistentMemory) -> bool:
+    """Recognize only the saved decision summary, never source evidence or a reclassified note."""
+    if not is_local_visual_decision(row) or not is_shared_decision(row) or row.lineage or row.adaptation is not None:
+        return False
+    fields = row.content.split("。 ")
+    if (
+        len(fields) < 2 or fields[0] != f"一緒に決めたこと：{row.timeline.topic}" or not row.timeline.topic
+        or not fields[1].startswith("選んだもの：")
+        or len(row.content) > 500 or "\r" in row.content or "\n" in row.content
+        or contains_sensitive_memory_text(row.content)
+        or (row.timeline.scope is not None and contains_sensitive_memory_text(row.timeline.scope))
+    ):
+        return False
+    keys = tuple(field.partition("：")[0] for field in fields)
+    return (
+        len(set(keys)) == len(keys)
+        and set(keys[2:]) <= {"本人が確認した理由", "比較した候補", "本人が確認した条件"}
+        and all(field.partition("：")[2].strip() for field in fields)
+    )
+
+
+def visual_episode_visible(row: PersistentMemory, purpose: VisualEpisodeRecall) -> bool:
+    return (
+        purpose == "local" or not is_local_visual_decision(row)
+        or (purpose == "allowed" and is_outbound_visual_episode(row))
+    )
+
+
+def _project_alias(topic: str | None) -> str | None:
+    if not topic:
+        return None
+    name, separator, subject = normalize("NFKC", topic).partition("の")
+    name = name.strip()
+    if not separator or not subject.strip() or len(name) < 3 or not re.fullmatch(r"[\wー・ -]{3,36}", name):
+        return None
+    return name
+
+
+def named_decision_aliases(message: str, rows: tuple[PersistentMemory, ...]) -> tuple[str, ...]:
+    """Recognize an explicit project shorthand, not an arbitrary fuzzy match."""
+    text = decision_reference_text(message)
+    result: set[str] = set()
+    for row in rows:
+        if not is_shared_decision(row) or (name := _project_alias(row.timeline.topic)) is None:
+            continue
+        # A three-character shorthand needs an explicit historical decision,
+        # not just a neighboring word that happens to match an episode prefix.
+        before = r"(?:決めた|選んだ|採用した)" if len(name) == 3 else (
+            r"(?:^|[\s、，。！？!?：:]|(?:一緒に|前回|昨日|先日|以前)(?:の|は)?|前に|決めた|選んだ|採用した)"
+        )
+        after = r"(?=$|[\s、，。！？!?：:]|の|で|は|を|って|について|に関して)"
+        if (len(name) > 3 or _HISTORICAL.search(text)) and re.search(
+            rf"{before}{re.escape(name)}{after}", text,
+        ) and (key := _label_key(name)):
+            result.add(key)
+    return tuple(sorted(result))
+
+
 def requires_shared_decision_evidence(message: str) -> bool:
     text = normalize("NFKC", unquoted_text(message))
     return bool(_YESTERDAY.search(text) or _OTHER_DAY.search(text))
@@ -78,21 +158,26 @@ def requires_shared_decision_evidence(message: str) -> bool:
 class DecisionScope:
     topics: tuple[str, ...]
     on_date: date | None
+    aliases: tuple[str, ...] = ()
 
     def matches(self, row: PersistentMemory) -> bool:
         occurred = row.timeline.occurred_at
         return (
             is_shared_decision(row)
-            and (not self.topics or _label_key(row.timeline.topic) in self.topics)
+            and (
+                (not self.topics and not self.aliases)
+                or _label_key(row.timeline.topic) in self.topics
+                or _label_key(_project_alias(row.timeline.topic)) in self.aliases
+            )
             and (self.on_date is None or occurred is not None and occurred.astimezone(_JST).date() == self.on_date)
         )
 
 
 def decision_scope(
-    message: str, topics: tuple[str, ...], explicit_date: date | None, now: datetime,
+    message: str, topics: tuple[str, ...], explicit_date: date | None, now: datetime, *, aliases: tuple[str, ...] = (),
 ) -> DecisionScope | None:
     text = normalize("NFKC", unquoted_text(message)).strip()
-    if not topics and not _DEICTIC.match(text):
+    if not topics and not aliases and not _DEICTIC.match(text):
         return None  # Do not use a unique episode to guess what an unknown named object refers to.
     on_date = explicit_date if re.search(_ABSOLUTE_DATE, text) else None
     if on_date is None:
@@ -100,4 +185,4 @@ def decision_scope(
             on_date = now.astimezone(_JST).date() - timedelta(days=2)
         elif _YESTERDAY.search(text):
             on_date = now.astimezone(_JST).date() - timedelta(days=1)
-    return DecisionScope(tuple(key for topic in topics if (key := _label_key(topic))), on_date)
+    return DecisionScope(tuple(key for topic in topics if (key := _label_key(topic))), on_date, aliases)

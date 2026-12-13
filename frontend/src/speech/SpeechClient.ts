@@ -113,11 +113,13 @@ export class SpeechClient {
       return await Promise.race([consumed, aborted]);
     } catch (error: unknown) {
       if (controller.signal.aborted && !parentSignal?.aborted) {
-        throw new SpeechApiError("音声生成が時間内に完了しませんでした。", 504, "client_timeout");
+        const message = path === "/speech" ? "音声生成が時間内に完了しませんでした。"
+          : path === "/speech/voices" ? "声の一覧の取得がタイムアウトしました。" : "音声出力の接続確認がタイムアウトしました。";
+        throw new SpeechApiError(message, 504, "client_timeout");
       }
       if (parentSignal?.aborted) throw error;
       if (error instanceof SpeechApiError) throw error;
-      throw new SpeechApiError("音声Backendへ接続できませんでした。VOICEVOXの起動状態を確認してください。");
+      throw new SpeechApiError("音声出力の接続先（Adaptive Core）に届きません。起動状態を確認してください。", null, "client_unreachable");
     } finally {
       globalThis.clearTimeout(timeout);
       parentSignal?.removeEventListener("abort", abortFromParent);

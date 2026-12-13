@@ -1,0 +1,204 @@
+/* Notebook: the remembered sentence or change is the disclosure target. */
+#settings-dialog #settings-personalization .policy-overview {
+  margin: 4px 0 12px;
+}
+
+#settings-dialog #settings-personalization .policy-heading {
+  margin: 0;
+}
+
+#settings-dialog #settings-personalization #policy-use-status {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--settings-muted);
+}
+
+/* The positive state is a reference rule, not a guarantee for the next turn. */
+#settings-dialog #settings-personalization .policy-overview:has(#policy-use-status[data-state=eligible]) {
+  display: flex;
+  flex-direction: column;
+}
+
+#settings-dialog #settings-personalization .policy-heading:has(#policy-use-status[data-state=eligible]) {
+  order: 1;
+}
+
+#settings-dialog #settings-personalization .policy-entry,
+#settings-dialog #settings-memory .persistent-memory-item {
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--settings-ink);
+}
+
+#settings-dialog #settings-personalization .policy-entry + .policy-entry,
+#settings-dialog #settings-memory .persistent-memory-item + .persistent-memory-item {
+  border-top: 1px solid var(--settings-line);
+}
+
+#settings-dialog :is(#settings-memory, #settings-personalization) :is(.persistent-memory-item, .policy-entry) > summary {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  list-style: none;
+  gap: 3px;
+  min-height: 56px;
+  padding: 16px 26px 16px 0;
+  cursor: pointer;
+  font-size: 16px;
+  font-weight: 450;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  color: inherit;
+}
+
+#settings-dialog :is(#settings-memory, #settings-personalization) :is(.persistent-memory-item, .policy-entry) > summary::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  top: calc(50% - 4px);
+  width: 7px;
+  height: 7px;
+  border: solid var(--settings-muted);
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+
+#settings-dialog :is(#settings-memory, #settings-personalization) :is(.persistent-memory-item, .policy-entry)[open] > summary::after {
+  transform: rotate(135deg);
+}
+
+#settings-dialog #settings-personalization .policy-entry small,
+#settings-dialog #settings-memory .memory-tags small,
+#settings-dialog #settings-memory .decision-context {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.6;
+  color: var(--settings-muted);
+}
+
+#settings-dialog #settings-memory .memory-tags :is(.memory-tentative, .memory-paused) {
+  color: #84531f;
+}
+
+#settings-dialog #settings-memory strong.memory-prose {
+  font-weight: 500;
+}
+
+#settings-dialog #settings-memory .memory-row-detail:has(> :is(.memory-editor, .memory-delete-confirm):not([hidden]))
+  > :is(.memory-source, .decision-context) {
+  display: none;
+}
+
+#settings-dialog #settings-memory .memory-tools {
+  margin-inline-start: 0;
+  gap: 6px;
+}
+
+#settings-dialog #settings-memory [data-edit-memory] {
+  background: var(--settings-selected);
+  color: var(--settings-accent);
+  padding-inline: 14px;
+}
+
+#settings-dialog #settings-memory .memory-management {
+  display: flex;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+#settings-dialog #settings-memory .memory-management button {
+  color: var(--settings-muted);
+}
+
+#settings-dialog #settings-memory .memory-delete-confirm button,
+#settings-dialog #settings-memory .memory-editor-buttons button {
+  min-height: 44px;
+}
+
+#settings-dialog #settings-memory .memory-delete-confirm button.is-danger {
+  background: var(--room-danger);
+  color: white;
+}
+
+#settings-dialog #settings-memory .memory-navigation {
+  border-top: 1px solid var(--settings-line);
+  border-bottom: 0;
+  padding-block: 4px;
+}
+
+#settings-dialog #settings-personalization .policy-entry[open] {
+  padding-bottom: 10px;
+}
+
+#settings-dialog #settings-personalization .wish-actions-body {
+  margin: -5px 0 0 -9px;
+}
+
+#settings-dialog #settings-personalization .learned-actions .policy-action > button {
+  margin: -5px 0 0 -9px;
+}
+
+#settings-dialog #settings-personalization .policy-source > summary,
+#settings-dialog #settings-memory .memory-source > summary {
+  min-height: 44px;
+  align-content: center;
+  color: var(--settings-muted);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 450;
+}
+
+#settings-dialog #settings-personalization .policy-source :is(p, blockquote) {
+  margin: 2px 0 6px;
+  color: var(--settings-muted);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+#settings-dialog #settings-personalization .policy-source blockquote {
+  padding-left: 12px;
+  border-left: 2px solid var(--settings-line);
+  color: var(--settings-ink);
+}
+
+#settings-dialog #settings-personalization .policy-entry:has(.policy-confirm:not([hidden])) .policy-source,
+#settings-dialog #settings-personalization .policy-action [hidden] {
+  display: none;
+}
+
+#settings-dialog #settings-personalization .policy-confirm p {
+  flex-basis: 100%;
+  font-size: 14px;
+  color: var(--settings-ink);
+}
+
+#settings-dialog #settings-personalization .policy-confirm button.is-danger {
+  background: var(--room-danger);
+  color: #fff;
+  padding-inline: 16px;
+}
+
+#settings-dialog #settings-personalization .policy-row button,
+#settings-dialog #settings-memory .memory-tools button {
+  min-height: 44px;
+  font-weight: 500;
+}
+
+@media (hover: hover) {
+  #settings-dialog #settings-memory [data-edit-memory]:hover:not(:disabled) {
+    background: var(--settings-accent);
+    color: white;
+  }
+  #settings-dialog #settings-memory .memory-management button.is-danger:hover:not(:disabled) {
+    color: var(--room-danger);
+  }
+  #settings-dialog :is(#settings-memory, #settings-personalization) :is(.persistent-memory-item, .policy-entry) > summary:hover {
+    color: var(--settings-accent);
+  }
+}

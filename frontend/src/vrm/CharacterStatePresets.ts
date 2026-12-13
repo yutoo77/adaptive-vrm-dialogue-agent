@@ -72,12 +72,14 @@ export const CHARACTER_STATE_PRESETS: Readonly<Record<CharacterState, CharacterS
     message: "明るい表情で応答します",
     tone: "rose",
     expressions: [
-      { name: "happy", weight: 0.85 },
-      { name: "relaxed", weight: 0.5 },
+      // Keep sustained expressions softer than the brief authored delight cue.
+      // This preset's smile includes eyelid closure on the current character.
+      { name: "happy", weight: 0.23 },
+      { name: "relaxed", weight: 0.32 },
       { name: "neutral", weight: 1 },
     ],
-    posture: { headPitch: -0.02, headYaw: 0, headRoll: -0.025, neckPitch: -0.01, chestPitch: -0.025, chestRoll: 0 },
-    gaze: { mode: "pointer", pointerInfluence: 0.3, offsetX: 0, offsetY: 0.02 },
+    posture: { headPitch: -0.008, headYaw: 0, headRoll: -0.025, neckPitch: -0.01, chestPitch: -0.025, chestRoll: 0 },
+    gaze: { mode: "pointer", pointerInfluence: 0.3, offsetX: 0, offsetY: 0 },
     motion: { speed: 1.22, breath: 1.08, sway: 1.08, bounce: 0.35, blink: 1.08 },
   },
   gentle: {
@@ -87,12 +89,14 @@ export const CHARACTER_STATE_PRESETS: Readonly<Record<CharacterState, CharacterS
     message: "穏やかな表情と動きに切り替えます",
     tone: "teal",
     expressions: [
-      { name: "relaxed", weight: 0.55 },
-      { name: "happy", weight: 0.22 },
+      // VRM relaxation can include eyelid closure as well as the smile.
+      // Keep everyday replies open-eyed without changing deliberate joy or blinking.
+      { name: "relaxed", weight: 0.32 },
+      { name: "happy", weight: 0.17 },
       { name: "neutral", weight: 1 },
     ],
-    posture: { headPitch: 0.02, headYaw: 0, headRoll: 0.02, neckPitch: 0.01, chestPitch: 0.01, chestRoll: 0 },
-    gaze: { mode: "center", pointerInfluence: 0.16, offsetX: 0, offsetY: -0.015 },
+    posture: { headPitch: 0.008, headYaw: 0, headRoll: 0.015, neckPitch: 0.005, chestPitch: 0.01, chestRoll: 0 },
+    gaze: { mode: "center", pointerInfluence: 0.16, offsetX: 0, offsetY: 0 },
     motion: { speed: 0.62, breath: 0.72, sway: 0.38, bounce: 0, blink: 0.86 },
   },
   curious: {

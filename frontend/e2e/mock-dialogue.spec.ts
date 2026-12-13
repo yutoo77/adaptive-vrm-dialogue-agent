@@ -22,7 +22,8 @@ test("free Mock dialogue completes one browser round trip", async ({ page }) => 
   await expect(page.locator("#character-version")).toHaveText("v1.1.0");
   await expect(page.locator("#character-tagline")).toHaveText("静かに寄り添い、考えをほどく案内役");
   await expect(page.locator("#dialogue-provider")).toHaveText("定型応答");
-  await expect(page.locator("#dialogue-provider-note")).toHaveText("定型応答 · 外部送信なし");
+  await expect(page.locator("#dialogue-provider-note")).toHaveText("この対話は端末内");
+  await expect(page.locator("#dialogue-privacy")).toContainText("この対話は外部に送りません");
 
   const input = page.getByRole("textbox", { name: "メッセージ" });
   await expect(input).toBeEnabled();
@@ -34,18 +35,24 @@ test("free Mock dialogue completes one browser round trip", async ({ page }) => 
   await expect(dialogueLog.locator(".is-assistant p")).toContainText("今日はどんなことを話そうか");
   await expect(dialogueLog.locator(".is-assistant > span")).toHaveText("しずく");
   await expect(page.locator("#dialogue-memory")).toContainText("直近 1 / 10往復");
-  await expect(page.getByRole("button", { name: "送信" })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await expect(page.locator("#dialogue-error")).toBeHidden();
   await expect(page.locator("#speech-status-message")).toContainText("Text回答はそのまま確認できます");
 
   // A standalone proxy + disabled Core is expected in this scenario. Network outages
   // returning a different 503 must still fail, even on this same endpoint.
-  const coreStatus = await coreStatusResponse;
-  expect(coreStatus.status()).toBe(503);
-  expect(coreStatus.headers()["x-adaptive-proxy-speech-mode"]).toBe("standalone");
-  expect(await coreStatus.json()).toEqual({ detail: "shared_core_disabled" });
+  // Typing and submit may straddle the activity interval on a slow host.
+  // Validate each discovery, not just the first, before excluding it.
+  const discoveries = new Set([await coreStatusResponse, ...failedResponses.filter(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === "/api/core/status",
+  )]);
+  for (const discovery of discoveries) {
+    expect(discovery.status()).toBe(503);
+    expect(discovery.headers()["x-adaptive-proxy-speech-mode"]).toBe("standalone");
+    expect(await discovery.json()).toEqual({ detail: "shared_core_disabled" });
+  }
   const unexpectedResponses = failedResponses
-    .filter((response) => response !== coreStatus
+    .filter((response) => !discoveries.has(response)
       && !(response.status() === 503 && new URL(response.url()).pathname === "/api/speech"))
     .map((response) => ({ status: response.status(), url: response.url() }));
   const unexpectedRuntimeErrors = runtimeErrors.filter(
@@ -59,13 +66,17 @@ test("secondary controls stay behind progressive disclosure", async ({ page }) =
   await page.goto("/");
 
   await expect(page.locator(".stage-world")).toBeVisible();
-  await expect(page.locator(".stage-world")).toHaveCSS("background-image", /moonlit-room.*\.webp/);
+  await expect(page.locator(".stage-world")).toHaveCSS("background-image", /day-room.*\.jpg/);
   const modelPicker = page.locator("#settings-character .file-button");
   await expect(modelPicker).toBeHidden();
 
-  await page.getByRole("button", { name: "キャラクターを調整", exact: true }).click();
+  await page.locator("#settings-open").click();
+  await page.locator("#settings-tab-character").click();
+  await expect(modelPicker).toBeHidden();
+  await page.locator("#character-model summary").click();
   await expect(modelPicker).toBeVisible();
-  await expect(page.getByText("手動で状態を確認", { exact: true })).toBeVisible();
+  await page.locator("#settings-back").click();
+  await page.getByText("しぐさを試す", { exact: true }).click();
 
   await page.locator('button[data-character-state="thinking"]').click();
   await expect(page.locator("#app")).toHaveAttribute("data-state", "thinking");
@@ -79,7 +90,7 @@ test("short emotional residue remains visible without adding another control", a
   await input.fill("今日は疲れた");
   await send.click();
   await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(1);
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
 
   await input.fill("そうなんだ");
   await send.click();
@@ -93,10 +104,13 @@ test("short emotional residue remains visible without adding another control", a
 test("explicit response style reaches the free Mock provider", async ({ page }) => {
   await page.goto("/");
 
+  await page.locator("#settings-open").click();
+  await page.locator("#settings-tab-voice").click();
   const style = page.getByRole("combobox", { name: "話し方", exact: true });
   await expect(style).toHaveValue("balanced");
   await expect(style.locator("option:checked")).toHaveText("ふつう");
   await style.selectOption("detailed");
+  await page.keyboard.press("Escape");
   await page.evaluate(() => {
     const state = window as unknown as { streamingTransitionSeen: boolean };
     state.streamingTransitionSeen = false;
@@ -122,7 +136,11 @@ test("explicit response style reaches the free Mock provider", async ({ page }) 
   )).toBe(true);
   await expect(page.locator("#latency-first-text")).not.toHaveText("—");
   await expect(page.locator("#latency-text-complete")).not.toHaveText("—");
+  await page.locator("#settings-open").click();
+  await page.locator("#settings-tab-voice").click();
+  await expect(style).toBeVisible();
   await expect(style).toBeEnabled();
+  await expect(style).toHaveValue("detailed");
 });
 
 test("a closed sentence reaches speech while the reply is still streaming", async ({ page }) => {
@@ -197,7 +215,7 @@ test("user can cancel an active response and return to idle", async ({ page }) =
   await stop.click();
   releaseDialogue?.();
 
-  await expect(page.getByRole("button", { name: "送信" })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await expect(page.locator("#app")).toHaveAttribute("data-state", "idle");
   await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(0);
   await expect(page.locator("#toast")).toContainText("応答を停止しました");

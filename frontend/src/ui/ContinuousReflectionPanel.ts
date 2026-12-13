@@ -2,6 +2,7 @@ import { record } from "../dialogue/AdaptiveStage";
 import type { DialogueResponse } from "../dialogue/types";
 import { STAGE_MOTIONS } from "../vrm/stagecraftTypes";
 import { parseReflectionCandidate, type ReflectionReviewCandidate } from "./ReflectionPanel";
+import { reflectionProse } from "./reflectionProse";
 
 const ID = /^[0-9a-f]{32}$/u;
 const SESSION = /^[A-Za-z0-9_-]{16,64}$/u;
@@ -205,8 +206,16 @@ export class ContinuousReflectionPanel {
 
   public isEnabled(): boolean { return this.enable.checked; }
 
+  private behaviorReceipts = false;
+
+  public setBehaviorReceipts(enabled: boolean): void {
+    this.behaviorReceipts = enabled;
+  }
+
+  public wantsReceipts(): boolean { return this.isEnabled() || this.behaviorReceipts; }
+
   public trackSession(sessionId: string): void {
-    if (!this.isEnabled() || !SESSION.test(sessionId) || this.sessionId === sessionId) return;
+    if (!this.wantsReceipts() || !SESSION.test(sessionId) || this.sessionId === sessionId) return;
     if (this.sessionId !== null) this.reset();
     this.sessionId = sessionId;
     this.syncSettings();
@@ -230,7 +239,7 @@ export class ContinuousReflectionPanel {
   public recordPresentation(
     response: Pick<CompletedTurn, "session_id" | "request_id">, report: PresentationAcknowledgment,
   ): void {
-    if (!this.isEnabled() || this.disposed || response.session_id !== this.sessionId ||
+    if (!this.wantsReceipts() || this.disposed || response.session_id !== this.sessionId ||
         !ID.test(response.request_id) || this.queuedReports.length >= MAX_QUEUED_REPORTS) return;
     const payload = normalizePresentationAcknowledgment(report);
     if (!payload) return;
@@ -606,7 +615,7 @@ export class ContinuousReflectionPanel {
     });
     const rules = document.createElement("p");
     rules.className = "persistent-memory-note";
-    rules.textContent = proposal.rules.join(" ／ ");
+    rules.textContent = "接し方に反映すること：" + proposal.rules.join(" ／ ");
     rules.hidden = !proposal.rules.length;
     const review = document.createElement("p");
     review.className = "persistent-memory-note";
@@ -650,7 +659,7 @@ export class ContinuousReflectionPanel {
       });
     });
     actions.append(approve, decline);
-    form.append(review, evidence, editor, rules, target, actions);
+    form.append(review, reflectionProse(editor), rules, evidence, target, actions);
     return form;
   }
 
@@ -813,7 +822,7 @@ function presentationSummary(value: unknown): string | null {
   ].filter(Boolean);
   const ratesText = rates.length ? ` ／ 再生区間の合成速度 ${formatRange(rates, "%")}` : "";
   const waitsText = waits.length ? ` ／ 追加の待ち時間 ${formatRange(waits, "ms")}` : "";
-  return `返答：生成 ${generated}・表示 ${displayed} ／ 音声区間：開始 ${speechStarted}・完了 ${speechCompleted}` +
+  return `返答：生成 ${generated}・全文表示 ${displayed} ／ 音声区間：開始 ${speechStarted}・完了 ${speechCompleted}` +
     (outcomes.length ? "・" + outcomes.join("・") : "") + ` ／ 演技：選択 ${selected}・開始 ${motionStarted}` +
     ratesText + waitsText;
 }

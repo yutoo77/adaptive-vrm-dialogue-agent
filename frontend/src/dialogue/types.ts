@@ -13,11 +13,40 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
 export type MemoryFacet = (typeof MEMORY_FACETS)[number];
 export type DialoguePurpose = (typeof DIALOGUE_PURPOSES)[number];
 
+export type LearningPurpose = "memory" | "adaptation" | "shared_experience_dialogue";
+export interface LearningConsent {
+  readonly allowed: boolean;
+  readonly available: boolean;
+  readonly revision: string;
+}
+export interface LearningConsents {
+  readonly memory: LearningConsent;
+  readonly adaptation: LearningConsent;
+  readonly shared_experience_dialogue?: LearningConsent;
+}
+export interface LearningConsentUpdate {
+  readonly purpose: LearningPurpose;
+  readonly allowed: boolean;
+  readonly expected_revision: string;
+}
+
 export interface DialogueOptions {
   readonly expected_provider?: DialogueProviderName;
   readonly use_persistent_memory?: boolean;
   readonly suggest_memory?: boolean;
   readonly adaptive_context?: boolean;
+  readonly auto_learn_memory?: boolean;
+  readonly auto_memory_external?: boolean;
+  readonly memory_consent_revision?: string;
+  readonly auto_learn_adaptation?: boolean;
+  readonly auto_adaptation_external?: boolean;
+  readonly adaptation_consent_revision?: string;
+  readonly auto_learn_behavior?: boolean;
+  readonly shared_learning_target?: string;
+  readonly shared_learning_focus?: "left" | "center" | "right";
+  readonly shared_learning_visual?: LocalSharedVisual;
+  readonly shared_learning_quarantined?: true;
+  readonly shared_memory_owner_text_external?: true;
   readonly learning_tools?: boolean;
   readonly visual_context?: TurnVisualContext;
   readonly unavailable_visual_reference?: true;
@@ -36,25 +65,46 @@ export interface DialogueOptions {
     readonly paused: boolean;
     readonly speak?: boolean;
     readonly model_planning?: boolean;
+    readonly everyday?: boolean;
+    readonly quiet_gap?: true;
+    readonly use_memory?: boolean;
   };
 }
 
-export interface ProactiveOffer {
+export interface GroundedProactiveOffer {
   readonly action: "suggest";
   readonly reason: "related_goal";
   readonly memory_id: string;
   readonly revision: number;
   readonly label: string;
   readonly speech_offer?: string;
+  readonly display_offer?: string;
   readonly intent?: "continue_topic" | "check_in" | "plan_next_step";
   readonly preview?: string;
   readonly presentation?: "prepared" | "visible" | "deferred";
+  readonly verify_display?: true;
 }
+
+export interface EverydayProactiveOffer {
+  readonly action: "suggest";
+  readonly reason: "everyday";
+  readonly label: "ひとこと";
+  readonly preview?: string;
+  readonly speech_offer?: string;
+  readonly display_offer?: string;
+  readonly intent?: never;
+  readonly presentation: "visible";
+  readonly verify_display?: true;
+}
+
+export type ProactiveOffer = GroundedProactiveOffer | EverydayProactiveOffer;
 
 export type ProactiveUpdate = ProactiveOffer | {
   readonly action: "pending";
   readonly reason: "model_pending";
   readonly plan_offer: string;
+  readonly quiet_gap?: true;
+  readonly retry_after_ms?: number;
 } | {
   readonly action: "pending";
   readonly reason: "model_later";
@@ -96,6 +146,14 @@ export interface ObservedObject {
   readonly label: string;
   readonly color: string | null;
   readonly position: "left" | "center" | "right" | "unknown";
+}
+
+export interface LocalSharedVisual {
+  readonly observation_id: string;
+  readonly observation_source: "local" | "external";
+  readonly receipt: string;
+  readonly objects: readonly ObservedObject[];
+  readonly selected_index?: number;
 }
 
 export interface TurnVisualContext {
@@ -185,12 +243,21 @@ export interface CharacterProfile {
   readonly performance: CharacterPerformanceProfile;
 }
 
+export interface DialogueTiming {
+  readonly total_ms: number;
+  readonly idle_ms: number;
+}
+
 export interface DialogueHealth {
   readonly status: "ready" | "configuration_error";
   readonly provider: DialogueProviderName;
   readonly model: string;
   readonly deep_model_configured?: boolean;
   readonly proactive_model_configured?: boolean;
+  readonly semantic_memory_configured?: boolean;
+  readonly semantic_adaptation_configured?: boolean;
+  readonly visual_decision_learning_configured?: boolean;
+  readonly dialogue_timing?: DialogueTiming;
   readonly api_key_configured: boolean;
   readonly message: string;
   readonly session_memory_enabled: boolean;
@@ -227,6 +294,10 @@ export interface PersistentMemoryItem {
   readonly revision?: number;
   readonly timeline?: MemoryTimeline;
   readonly lineage?: readonly { readonly id: string; readonly revision: number; readonly content_hash: string }[];
+  readonly automatic_evidence?: {
+    readonly origin: string;
+    readonly signals: readonly { readonly quote: string; readonly recorded_at: string }[];
+  } | null;
 }
 
 export interface PersistentMemoryListResponse {
@@ -265,6 +336,7 @@ export interface DialogueResponse {
   readonly session_summary_available: boolean;
   readonly relevant_memory_count: number;
   readonly saved_memory: PersistentMemoryItem | null;
+  readonly learning_notice?: string | null;
   readonly memory_candidate?: MemoryCandidate | null;
   readonly ai_context?: AIContextTrace | null;
   readonly stage_direction?: StageDirection | null;

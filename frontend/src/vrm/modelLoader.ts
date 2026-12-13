@@ -1,3 +1,4 @@
+import { LoadingManager } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
   VRMHumanBoneName,
@@ -37,12 +38,36 @@ export class ModelLoadError extends Error {
   }
 }
 
+/** VRM is a standalone container; opening one is not permission to fetch its dependencies. */
+export function createVRMLoadingPolicy(modelUrl: string): {
+  readonly manager: LoadingManager;
+  readonly hasRejectedResource: () => boolean;
+} {
+  const localOrigin = "http://localhost";
+  if (!modelUrl.startsWith("blob:") && !(
+    modelUrl.startsWith("/") && modelUrl[1] !== "/" && modelUrl[1] !== "\\"
+    && new URL(modelUrl, localOrigin).origin === localOrigin
+  )) {
+    throw new ModelLoadError("アプリ内のVRMまたは手元のVRMファイルを選択してください。", "Model URL must be local.");
+  }
+
+  let rejected = false;
+  const manager = new LoadingManager().setURLModifier((resourceUrl) => {
+    // GLTFLoader generates object URLs for images stored in GLB buffer views.
+    if (resourceUrl === modelUrl || /^(?:blob|data):/iu.test(resourceUrl)) return resourceUrl;
+    rejected = true;
+    throw standaloneModelError();
+  });
+  return { manager, hasRejectedResource: () => rejected };
+}
+
 export async function loadVRMModel(
   url: string,
   onProgress?: (ratio: number | null) => void,
 ): Promise<LoadedVRMModel> {
   const startedAt = performance.now();
-  const loader = new GLTFLoader();
+  const policy = createVRMLoadingPolicy(url);
+  const loader = new GLTFLoader(policy.manager);
   loader.register((parser) => new VRMLoaderPlugin(parser));
 
   try {
@@ -50,6 +75,12 @@ export async function loadVRMModel(
       const ratio = event.lengthComputable && event.total > 0 ? event.loaded / event.total : null;
       onProgress?.(ratio);
     });
+    // Three tolerates a missing texture by design; don't present a partially loaded
+    // model as successful when a referenced resource was deliberately blocked.
+    if (policy.hasRejectedResource()) {
+      for (const scene of gltf.scenes) VRMUtils.deepDispose(scene);
+      throw standaloneModelError();
+    }
     const candidate: unknown = gltf.userData["vrm"];
     if (!isVRM(candidate)) {
       throw new ModelLoadError(
@@ -68,6 +99,7 @@ export async function loadVRMModel(
       diagnostics: createDiagnostics(candidate, performance.now() - startedAt),
     };
   } catch (error: unknown) {
+    if (policy.hasRejectedResource()) throw standaloneModelError();
     if (error instanceof ModelLoadError) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     throw new ModelLoadError(
@@ -75,6 +107,13 @@ export async function loadVRMModel(
       detail,
     );
   }
+}
+
+function standaloneModelError(): ModelLoadError {
+  return new ModelLoadError(
+    "VRMは外部参照を含まない単体のファイルを選択してください。",
+    "External model resources were not loaded.",
+  );
 }
 
 export function disposeVRMModel(vrm: VRM): void {

@@ -10,7 +10,9 @@ const API = "**/api/dialogue/sessions/*/experience-reflection";
 
 async function openReview(page: Page): Promise<void> {
   await page.getByRole("button", { name: "設定", exact: true }).click();
-  await page.getByRole("tab", { name: "記憶", exact: true }).click();
+  await page.getByRole("tab", { name: "接し方", exact: true }).click();
+  const manual = page.locator("#personalization-manual");
+  if (await manual.getAttribute("open") === null) await manual.locator(":scope > summary").click();
   const panel = page.locator("#experience-reflection-panel");
   if (await panel.getAttribute("open") === null) await panel.locator(":scope > summary").click();
 }
@@ -20,7 +22,7 @@ async function completeTurn(page: Page, message: string): Promise<void> {
   await page.getByRole("textbox", { name: "メッセージ", exact: true }).fill(message);
   await page.getByRole("button", { name: "送信", exact: true }).click();
   await turn;
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
 }
 
 test.beforeEach(async ({ page }) => {
@@ -90,7 +92,7 @@ test("waits for multiple completed turns, then shows separate evidence for edit 
   await openReview(page);
   const panel = page.locator("#experience-reflection-panel");
   const start = panel.getByRole("button", { name: "今の会話を振り返る" });
-  const external = panel.getByLabel("振り返り用の外部送信を許可する");
+  const external = page.locator("#experience-reflection-external");
   await panel.getByLabel("この会話で使う").check();
   await expect(external).not.toBeChecked();
   await expect(start).toBeDisabled();
@@ -112,6 +114,8 @@ test("waits for multiple completed turns, then shows separate evidence for edit 
   expect(submitted).toHaveLength(1);
   expect(submitted[0]).toMatchObject({ allow_external: false });
   expect(decisions).toHaveLength(0);
+  await expect(forms.first().locator(".memory-prose")).toBeVisible();
+  await forms.first().locator(".reflection-edit summary").click();
   await forms.first().getByLabel("まとめた候補を編集").fill("相談中は最後まで静かに聞く");
   await forms.first().getByRole("button", { name: "承認して保存", exact: true }).click();
   await expect(forms).toHaveCount(1);
@@ -145,15 +149,19 @@ test("withdrawing optional external consent cancels a queued job", async ({ page
   await openReview(page);
   const panel = page.locator("#experience-reflection-panel");
   await panel.getByLabel("この会話で使う").check();
-  const external = panel.getByLabel("振り返り用の外部送信を許可する");
+  const external = page.locator("#experience-reflection-external");
+  await panel.locator("[data-grant=experience-reflection-automatic-external]").click();
   await external.check();
+  await page.locator("#settings-back").click();
   await page.keyboard.press("Escape");
   await completeTurn(page, MESSAGES[0]);
   await completeTurn(page, MESSAGES[1]);
   await openReview(page);
   await panel.getByRole("button", { name: "今の会話を振り返る" }).click();
   await expect(panel.getByRole("button", { name: "処理を中止" })).toBeVisible();
+  await panel.locator("[data-grant=experience-reflection-automatic-external]").click();
   await external.uncheck();
+  await page.locator("#settings-back").click();
   await expect(panel.getByText("振り返りを中止しました。")).toBeVisible();
   expect(requests).toHaveLength(1);
   expect(requests[0]).toMatchObject({ allow_external: true });
@@ -266,8 +274,10 @@ test("an approved consultation pace adds a bounded gap between playable sentence
     expect(response.ok()).toBe(true);
     saved = (await response.json() as { memory_id: string }).memory_id;
     // Approval saves the preference; application still needs its own opt-in.
-    await page.locator("summary").filter({ hasText: /^対話の補助$/u }).click();
-    const adaptation = page.getByRole("checkbox", { name: "会話に合わせて調整する", exact: true });
+    await page.locator("#settings-back").click();
+    await page.locator("#settings-back").click();
+    await page.locator("#policy-learning > summary").click();
+    const adaptation = page.getByRole("checkbox", { name: "場面に合わせて返答やしぐさを変える", exact: true });
     await expect(adaptation).not.toBeChecked();
     await adaptation.check();
     await page.keyboard.press("Escape");
@@ -299,7 +309,8 @@ test("prepares a local background candidate without saving, then clears automati
       manualStarts.push(request.url());
     }
   });
-  await page.goto("/");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
   await openReview(page);
   const panel = page.locator("#experience-reflection-panel");
   await panel.locator("#experience-reflection-enabled").check();
@@ -314,15 +325,26 @@ test("prepares a local background candidate without saving, then clears automati
   await auto.check();
   expect((await settingsSaved).ok()).toBe(true);
   await page.keyboard.press("Escape");
-  await completeTurn(page, "普段は表情を控えめにしてほしい。");
-  await completeTurn(page, "このまま話を続けよう。");
-  await completeTurn(page, "今日はここまでにしよう。");
+  // Use a genuinely long turn: the local reply no longer pads its echo with provider setup advice.
+  await completeTurn(page, "普段は表情を控えめにしてほしい。窓の向こうを眺めながら、いろいろなことを一緒に考える時間が私にはちょうどいいんだ。");
+  // A truncated caption is available in history but is not evidence of full display.
+  const readFull = page.getByRole("button", { name: "全文を読む", exact: true });
+  await expect(readFull).toBeVisible();
+  for (const greeting of ["こんにちは。このまま話を続けよう。", "こんにちは。今日はここまでにしよう。"]) {
+    const shown = page.waitForResponse((response) =>
+      response.ok() && response.url().endsWith("/presentation") &&
+      response.request().postDataJSON()?.displayed === true,
+    );
+    await completeTurn(page, greeting);
+    await expect(readFull).toBeHidden();
+    await shown;
+  }
   await openReview(page);
   await expect(panel.locator("#experience-reflection-status")).toContainText("自動：振り返りが終わりました。");
   await expect(panel.locator("form")).toHaveCount(1);
   await expect(panel.locator("form")).toContainText("表情 控えめ");
   await panel.getByText("表示・再生の記録", { exact: true }).click();
-  await expect(panel.getByText(/返答：生成 3・表示 3/u)).toBeVisible();
+  await expect(panel.getByText(/返答：生成 3・全文表示 2/u)).toBeVisible();
   expect(manualStarts).toHaveLength(0);
   const policy = await page.request.get("/api/adaptation/policies");
   expect((await policy.json()).general.expression).toBe("normal");

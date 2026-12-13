@@ -1,5 +1,13 @@
 import { expect, test } from "@playwright/test";
+import type { Locator } from "@playwright/test";
 import type { PersistentMemoryListResponse, PersistentMemoryMutationResponse } from "../src/dialogue/types";
+
+async function addCondition(panel: Locator, name: string, value: string) {
+  await panel.locator(".date-add").click();
+  await panel.locator(".date-add-list").getByRole("button", { name, exact: true }).click();
+  await panel.getByLabel(name, { exact: true }).fill(value);
+  await panel.getByRole("button", { name: "折りたたむ", exact: true }).click();
+}
 
 test("a past state remains editable without being treated as a consolidation source", async ({ page }) => {
   await page.route("**/models/private/character.vrm", (route) => route.fulfill({ status: 404 }));
@@ -7,21 +15,22 @@ test("a past state remains editable without being treated as a consolidation sou
   await page.goto("/");
   await page.getByRole("button", { name: "設定", exact: true }).click();
   await page.getByRole("tab", { name: "記憶", exact: true }).click();
+  await page.locator("#memory-organize > summary").click();
   const panel = page.locator("#longitudinal-memory");
-  await panel.getByText("日付・関連する記憶を整理", { exact: true }).click();
-  await panel.getByText("記憶の日時・話題・適用条件", { exact: true }).click();
-  await panel.getByText("状態が変わった場合", { exact: true }).click();
+  await panel.getByText("日付や条件を編集", { exact: true }).click();
+  await panel.locator(".date-new").click();
   await panel.getByLabel("内容", { exact: true }).fill("架空の月環は以前だけ銅色だった。");
-  await panel.getByLabel("話題", { exact: true }).fill("月環");
-  await panel.getByLabel("変わった項目（例：配色）", { exact: true }).fill("配色");
-  const start = panel.getByLabel("状態の開始", { exact: true });
-  const end = panel.getByLabel("状態の終了", { exact: true });
-  await start.fill("2025-02-08T12:00");
-  await end.fill("2025-02-07T12:00");
+  await addCondition(panel, "話題", "月環");
+  await addCondition(panel, "変わった項目", "配色");
+  await addCondition(panel, "状態の開始", "2025-02-08T12:00");
+  await addCondition(panel, "状態の終了", "2025-02-07T12:00");
   const save = panel.getByRole("button", { name: "記憶を保存", exact: true });
   await save.click();
   await expect(panel.getByRole("status")).toContainText("開始より後");
+  await panel.locator('[data-key="valid_until"]').click();
+  const end = panel.getByLabel("状態の終了", { exact: true });
   await end.fill("2025-02-09T12:00");
+  await panel.getByRole("button", { name: "折りたたむ", exact: true }).click();
   const saved = page.waitForResponse((response) => response.url().endsWith("/api/memories") &&
     response.request().method() === "POST");
   await save.click();
@@ -31,8 +40,12 @@ test("a past state remains editable without being treated as a consolidation sou
   try {
     expect(item.timeline).toMatchObject({ topic: "月環", attribute: "配色" });
     await expect(panel.getByRole("status")).toHaveText("記憶を保存しました。");
-    await panel.getByLabel("記憶を選ぶ", { exact: true }).selectOption(item.id);
-    await expect(start).toHaveValue("2025-02-08T12:00");
+    await page.locator("#settings-back").click();
+    await panel.locator(`[data-record="${item.id}"]`).click();
+    await panel.locator('[data-key="valid_from"]').click();
+    await expect(panel.getByLabel("状態の開始", { exact: true })).toHaveValue("2025-02-08T12:00");
+    await panel.getByRole("button", { name: "折りたたむ", exact: true }).click();
+    await panel.locator('[data-key="valid_until"]').click();
     await expect(end).toHaveValue("2025-02-09T12:00");
     await expect(panel.locator(`[data-memory-source-id="${item.id}"]`)).toHaveCount(0);
   } finally {
@@ -56,23 +69,25 @@ test("multi-day consolidation is review-only and rejects a stale approval", asyn
   await page.goto("/");
   await page.getByRole("button", { name: "設定", exact: true }).click();
   await page.getByRole("tab", { name: "記憶", exact: true }).click();
+  await page.locator("#memory-organize > summary").click();
   const panel = page.locator("#longitudinal-memory");
-  await panel.getByText("日付・関連する記憶を整理", { exact: true }).click();
-  await panel.getByText("記憶の日時・話題・適用条件", { exact: true }).click();
+  await panel.getByText("日付や条件を編集", { exact: true }).click();
 
   try {
+    await panel.locator(".date-new").click();
     await panel.getByLabel("内容", { exact: true }).fill(firstText);
-    await panel.getByLabel("時間の扱い", { exact: true }).selectOption("episode");
-    await panel.getByLabel("出来事の日時", { exact: true }).fill("2026-11-29T08:00");
-    await panel.getByLabel("話題", { exact: true }).fill("砂時計");
+    await panel.getByLabel("種類", { exact: true }).selectOption("episode");
+    await addCondition(panel, "出来事の日時", "2026-11-29T08:00");
+    await addCondition(panel, "話題", "砂時計");
     await panel.getByRole("button", { name: "記憶を保存", exact: true }).click();
     await expect(panel.getByRole("status")).toHaveText("記憶を保存しました。");
     const first = (await memoryItems()).find((row) => row.content === firstText);
     expect(first?.timeline).toMatchObject({ horizon: "episode", topic: "砂時計" });
     if (!first) throw new Error("Timeline memory not saved");
     ids.push(first.id);
-    await panel.getByText("記憶の日時・話題・適用条件", { exact: true }).click();
+    await page.locator("#settings-back").click();
 
+    await page.locator("#settings-back").click();
     const secondResponse = await page.request.post("/api/memories", {
       data: {
         content: secondText, kind: "episodic",
@@ -83,7 +98,9 @@ test("multi-day consolidation is review-only and rejects a stale approval", asyn
     const { item: second } = await secondResponse.json() as PersistentMemoryMutationResponse;
     ids.push(second.id);
     await page.locator("#persistent-memory-refresh").click();
-    const suggest = panel.getByLabel("同じ話題を日付をまたいで探す（端末内）");
+    await expect(panel.locator(`[data-memory-source-id="${second.id}"]`)).toHaveCount(1);
+    await panel.getByText("記憶をまとめる", { exact: true }).click();
+    const suggest = panel.getByLabel("別の日の同じ話題を探す（端末内）");
     await expect(suggest).not.toBeChecked();
     await suggest.check();
     await panel.getByRole("button", { name: "「砂時計」2件を選ぶ" }).click();
@@ -163,9 +180,11 @@ test("semantic discovery sends only the confirmed list and prepares a review-onl
     await page.goto("/");
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await page.getByRole("tab", { name: "記憶", exact: true }).click();
+    await page.locator("#memory-organize > summary").click();
     const panel = page.locator("#longitudinal-memory");
-    await panel.getByText("日付・関連する記憶を整理", { exact: true }).click();
-    await panel.getByText("言い換え・変化を含めて探す", { exact: true }).click();
+    await expect(panel.locator(`[data-memory-source-id="${excluded.id}"]`)).toHaveCount(1);
+    await panel.getByText("記憶をまとめる", { exact: true }).click();
+    await panel.getByText("OpenAIで言い換えや変化を探す", { exact: true }).click();
     await panel.locator(`[data-discovery-id="${excluded.id}"]`).uncheck();
     expect(requests).toBe(0);
     await panel.getByRole("button", { name: "選んだ記憶を送って探す", exact: true }).click();

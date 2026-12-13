@@ -1,5 +1,8 @@
 import "./styles.css";
 import "./ui/dialogueScene.css";
+import "./ui/daylightStage.css";
+import "./ui/daylightPanels.css";
+import "./ui/roomRenewal.css";
 
 import { DialogueClient } from "./dialogue/DialogueClient";
 import { DialogueController } from "./dialogue/DialogueController";
@@ -7,9 +10,8 @@ import { policyWave, stageFactors, type AdaptivePolicy } from "./dialogue/Adapti
 import { isWaveRequest, resolveEmbodiedPreference } from "./dialogue/EmbodiedPreference";
 import { PresentationSpeechOutput } from "./dialogue/PresentationSpeechOutput";
 import type {
-  DialoguePurpose, DialogueResponse, EmotionalContinuity, PersistentMemoryItem, TurnVisualContext,
+  DialoguePurpose, DialogueResponse, PersistentMemoryItem, TurnVisualContext,
 } from "./dialogue/types";
-import { ExperienceController } from "./experience/ExperienceController";
 import { mountCameraPanel, type CameraGestureEvent, type CameraPanel } from "./perception/CameraPanel";
 import { evaluatePerceptionActions, sealPerceptionEvent, type PerceptionEvent, type PerceptionSnapshot } from "./perception/PerceptionAction";
 import { SharedVisionPanel } from "./perception/SharedVisionPanel";
@@ -25,16 +27,23 @@ import { TranscriptionClient } from "./transcription/TranscriptionClient";
 import type { VoiceInputStatus } from "./transcription/types";
 import type { CameraSettings, CharacterState, PerformancePlan } from "./types/character";
 import { UIController } from "./ui/UIController";
+import { showMotionPreview } from "./ui/motionPreview";
 import { ReflectionPanel } from "./ui/ReflectionPanel";
 import { ContinuousReflectionPanel } from "./ui/ContinuousReflectionPanel";
 import { BehaviorReflectionPanel } from "./ui/BehaviorReflectionPanel";
 import { LivingControls } from "./ui/LivingControls";
 import { MemoryConsolidationPanel } from "./ui/MemoryConsolidationPanel";
 import { VoiceSettingsPanel } from "./ui/VoiceSettingsPanel";
-import { WorkspaceModes, type WorkspaceMode } from "./ui/WorkspaceModes";
 import { PerformanceTimelineController } from "./vrm/PerformanceTimelineController";
 import { STAGE_MOTIONS, STAGE_MOTION_LABELS } from "./vrm/stagecraftTypes";
 import { VRMViewer } from "./vrm/VRMViewer";
+import "./ui/roomLayout.css";
+import "./ui/roomMaterial.css";
+import "./ui/roomNotebook.css";
+import "./ui/paper.css";
+import "./ui/memoryPaper.css";
+import "./ui/policyPaper.css";
+import "./ui/settingsPaper.css";
 
 const root = document.querySelector<HTMLElement>("#app");
 if (!root) throw new Error("Application root was not found.");
@@ -44,13 +53,19 @@ const coreSpeech = new CoreSpeechCoordinator();
 let viewer: VRMViewer | null = null;
 let performanceTimeline: PerformanceTimelineController | null = null;
 let voiceSettings: VoiceSettingsPanel | null = null;
-let experience: ExperienceController | null = null;
-let workspaceModes: WorkspaceModes | null = null;
 let sharedVision: SharedVisionPanel | null = null;
 let sceneCamera: CameraPanel | null = null;
 let reflectionPanel: ReflectionPanel | null = null;
 let continuousPanel: ContinuousReflectionPanel | null = null;
 let behaviorPanel: BehaviorReflectionPanel | null = null;
+let autoMemoryEnabled = false;
+let localVisualLearningConfigured = false;
+let semanticMemoryEnabled = false;
+let semanticNoticeVersion = 0;
+let semanticAdaptationScope = 0;
+let adaptationNoticeVersion = 0;
+let autoBehaviorEnabled = false;
+
 let livingControls: LivingControls | null = null;
 let memoryConsolidation: MemoryConsolidationPanel | null = null;
 type Presentation = Parameters<ContinuousReflectionPanel["recordPresentation"]>[1];
@@ -69,6 +84,7 @@ let visualTurnActive = false;
 let visualTurnContext: TurnVisualContext | undefined;
 let visualPlaybackContext: TurnVisualContext | undefined;
 let visualAttentionInterval: number | null = null;
+let lastLook: { id: string; time: number } | undefined;
 let expressive = false;
 let motionMemoryEnabled = true;
 let sharedDecisionAvailable = false;
@@ -76,16 +92,9 @@ let adaptiveMotion = false;
 let approvedMemories: readonly PersistentMemoryItem[] = [];
 let requestedWave: string | null = null;
 let waveReadyUntil = 0;
-let currentMode: WorkspaceMode = "dialogue";
-let dialoguePresentationAllowed = true;
 let dialogueBusy = false;
-let experienceBusy = false;
-let experienceSpeechInitialized = false;
-let normalContinuity: EmotionalContinuity | null = null;
 let normalPerformance: PerformancePlan | null = null;
-let experiencePerformance: PerformancePlan | null = null;
 let normalSpeechStatus: SpeechStatus = { state: "checking", message: "音声を確認しています。", action: "none" };
-let experienceSpeechStatus: SpeechStatus = normalSpeechStatus;
 let voiceInputStatus: VoiceInputStatus = { state: "checking", message: "音声入力を確認しています。", action: "none" };
 let composingTimer: ReturnType<typeof setTimeout> | null = null;
 let turnActivityTimer: ReturnType<typeof setInterval> | null = null;
@@ -99,7 +108,7 @@ function presenceSnapshot(policy = turnPolicy, simulation = false): PerceptionSn
   const options = livingControls?.turnOptions().proactive;
   const quiet = Boolean(livingControls?.temporarilyPaused || (options && livingControls?.isQuiet()));
   return {
-    epoch: gestureEpoch, scene: stageScene, nowMs, mode: currentMode, quiet,
+    epoch: gestureEpoch, scene: stageScene, nowMs, quiet,
     visible: !document.hidden, focused: document.hasFocus(),
     modalOpen: !simulation && document.querySelector("dialog[open]") !== null,
     composing: composingTimer !== null || livingControls?.editing === true,
@@ -141,6 +150,7 @@ function releasePresence(interrupt = false): void {
   presenceTimer = null;
   if (!interrupt || !previous) return;
   if (previous.event.source === "initiative") {
+    noteInitiativeCompleted = undefined;
     initiativeSpeech.discard();
     if (initiativeSpeaking) finishInitiative();
   } else if (previous.phase === "running") viewer?.cancelExpressiveMotion();
@@ -163,7 +173,7 @@ function clearQuietInput(): void {
 }
 
 function noteComposing(event: Event): void {
-  if (!event.isTrusted || currentMode !== "dialogue" || dialogueBusy || document.hidden
+  if (!event.isTrusted || dialogueBusy || document.hidden
     || ["requesting", "recording", "processing"].includes(voiceInputStatus.state)) return;
   if (composingTimer !== null) clearTimeout(composingTimer);
   viewer?.setQuietInput("composing");
@@ -173,7 +183,7 @@ function noteComposing(event: Event): void {
 }
 
 function syncCoreActivity(): void {
-  const active = !document.hidden && (dialogueBusy || experienceBusy ||
+  const active = !document.hidden && (dialogueBusy ||
     ["requesting", "recording", "processing"].includes(voiceInputStatus.state));
   if (active && turnActivityTimer === null) {
     coreSpeech.noteManual();
@@ -197,7 +207,11 @@ function syncInitiative(): void {
   if (attentionEvent && evaluatePerceptionActions([attentionEvent], state).disposition !== "attach_to_dialogue") {
     resetAttention();
   }
-  livingControls.setCanShow(canAdmitInitiative("show"), canAdmitInitiative("speak"));
+  livingControls.setCanShow(
+    canAdmitInitiative("show"), canAdmitInitiative("speak"),
+    state.visible && state.focused && !state.modalOpen && !state.quiet
+      && !state.microphoneBusy && !state.sharedActive,
+  );
 }
 
 function canAdmitInitiative(kind: "show" | "speak"): boolean {
@@ -221,7 +235,7 @@ function resetAttention(): void {
   viewer?.setSceneAttention(null);
 }
 
-function glanceAtImage(context: TurnVisualContext | undefined, intervalId?: number): boolean {
+function glanceAtImage(context: TurnVisualContext | undefined, intervalId?: number, replay = false): boolean {
   const id = context?.target_id;
   if (!id || !sharedVision?.isCurrentVisible(context)) return false;
   const turnId = `turn-${gestureEpoch}`;
@@ -232,12 +246,16 @@ function glanceAtImage(context: TurnVisualContext | undefined, intervalId?: numb
     authorities: { ...snapshot.authorities, shared: { id, generation: snapshot.epoch, allowed: true } },
   });
   if (decision.disposition !== "attach_to_dialogue" || !event) return false;
+  if (!replay && lastLook?.id === id && performance.now() - lastLook.time < 8000) return sceneAttentionTimer !== null;
   const point = sharedVision?.showAttention(ui.viewport, context);
   if (!point) { resetAttention(); return false; }
   if (sceneAttentionTimer !== null) clearTimeout(sceneAttentionTimer);
   attentionEvent = event;
   visualAttentionInterval = intervalId ?? null;
-  viewer?.setSceneAttention(decision.action.style === "subtle" ? { x: point.x * .65, y: point.y * .65 } : point,
+  lastLook = { id, time: performance.now() };
+  const aim = viewer?.attentionOnDesk(point) ?? point;
+  const weight = decision.action.style === "subtle" ? .65 : 1;
+  viewer?.setSceneAttention({ x: aim.x * weight, y: aim.y * weight },
     intervalId !== undefined);
   sceneAttentionTimer = setTimeout(() => { resetAttention(); syncInitiative(); }, 1750);
   return true;
@@ -270,7 +288,7 @@ function updateMotionPreference(): void {
 }
 
 function tryRequestedWave(): void {
-  if (!requestedWave || !waveReadyUntil || dialogueBusy || currentMode !== "dialogue") return;
+  if (!requestedWave || !waveReadyUntil || dialogueBusy) return;
   if (performance.now() > waveReadyUntil) { clearRequestedWave(); return; }
   if (["playing", "generating"].includes(normalSpeechStatus.state)) return;
   const { waveScale } = resolveEmbodiedPreference(motionMemoryEnabled ? approvedMemories : [], requestedWave);
@@ -307,8 +325,8 @@ const speechClient = new SpeechClient();
 const traceConversationTiming = import.meta.env.DEV && new URLSearchParams(location.search).has("phase1-timing");
 let previewActive = false;
 const lipSync = new LipSyncController({
-  onViseme: (viseme, weight) => { if (currentMode === "dialogue") viewer?.setLipSyncViseme(viseme, weight); },
-  onReset: () => { if (currentMode === "dialogue") viewer?.resetLipSync(); },
+  onViseme: (viseme, weight) => { viewer?.setLipSyncViseme(viseme, weight); },
+  onReset: () => { viewer?.resetLipSync(); },
 });
 const speech = new SpeechController(
   speechClient,
@@ -319,14 +337,12 @@ const speech = new SpeechController(
     onStatusChange: (status) => {
       normalSpeechStatus = status;
       syncInitiative();
-      if (currentMode === "dialogue") {
-        viewer?.setSpeaking(status.state === "playing");
-        ui.updateSpeechStatus(status);
-        if (!previewActive) voiceSettings?.setSpeechStatus(status);
-        tryRequestedWave();
-      }
+      viewer?.setSpeaking(status.state === "playing");
+      ui.updateSpeechStatus(status);
+      if (!previewActive) voiceSettings?.setSpeechStatus(status);
+      tryRequestedWave();
     },
-    onPlaybackChange: (event) => { if (currentMode === "dialogue") performanceTimeline?.handlePlayback(event); },
+    onPlaybackChange: (event) => { performanceTimeline?.handlePlayback(event); },
     onStageInterval: (event) => {
       if (event.type === "ended") {
         viewer?.endSpeechStageInterval(event.id);
@@ -336,9 +352,8 @@ const speech = new SpeechController(
         speechReceipts.delete(event.id);
         return;
       }
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
       const context = event.replay ? visualPlaybackContext : visualTurnContext ?? visualPlaybackContext;
-      const anchored = event.direction?.focus === "shared" && glanceAtImage(context, event.id);
+      const anchored = event.direction?.focus === "shared" && glanceAtImage(context, event.id, event.replay && event.segmentIndex === 0);
       if (!anchored) resetAttention();
       const direction = guardSharedFocus(event.direction, anchored);
       const motion = viewer?.beginSpeechStageInterval(event.id, direction, event.durationMs, event.clock);
@@ -356,28 +371,13 @@ const speech = new SpeechController(
         }
       });
     },
-    onWarning: (message) => { if (currentMode === "dialogue") ui.addWarning(message); },
+    onWarning: (message) => { ui.addWarning(message); },
   },
   lipSync, undefined, undefined, coreSpeech,
 );
-const experienceLipSync = new LipSyncController({
-  onViseme: (viseme, weight) => { if (currentMode === "experience") viewer?.setLipSyncViseme(viseme, weight); },
-  onReset: () => { if (currentMode === "experience") viewer?.resetLipSync(); },
-});
-const experienceSpeech = new SpeechController(speechClient, {
-  onStatusChange: (status) => {
-    experienceSpeechStatus = status;
-    experience?.setSpeechStatus(status);
-    if (currentMode === "experience") {
-      ui.updateSpeechStatus(status);
-      if (!previewActive) voiceSettings?.setSpeechStatus(status);
-    }
-  },
-  onPlaybackChange: (event) => { if (currentMode === "experience") performanceTimeline?.handlePlayback(event); },
-  onWarning: (message) => { if (currentMode === "experience") ui.addWarning(message); },
-}, experienceLipSync, undefined, undefined, coreSpeech);
 let initiativeSpeaking = false;
 let initiativePoseActive = false;
+let noteInitiativeCompleted: (() => void) | undefined;
 function finishInitiative(): void {
   initiativeSpeaking = false;
   if (presenceEffect?.event.source === "initiative") releasePresence();
@@ -385,13 +385,18 @@ function finishInitiative(): void {
   viewer?.setSpeaking(false);
   if (initiativePoseActive) {
     initiativePoseActive = false;
-    if (currentMode === "dialogue" && !dialogueBusy && voiceInputStatus.state !== "recording") {
+    if (!dialogueBusy && voiceInputStatus.state !== "recording") {
       viewer?.returnToEmotionalBaseline();
     }
   }
 }
 const initiativeSpeech = new SpeechController(speechClient, {
-  onPlaybackChange: () => {},
+  onPlaybackChange: (event) => {
+    if (event.type === "started") return;
+    const completed = noteInitiativeCompleted;
+    noteInitiativeCompleted = undefined;
+    if (event.type === "completed") completed?.();
+  },
   onStatusChange: (status) => {
     if (!initiativeSpeaking) return;
     viewer?.setSpeaking(status.state === "playing");
@@ -405,8 +410,7 @@ const initiativeSpeech = new SpeechController(speechClient, {
   onViseme: (viseme, weight) => { if (initiativeSpeaking) viewer?.setLipSyncViseme(viseme, weight); },
   onReset: () => { if (initiativeSpeaking) viewer?.resetLipSync(); },
 }), undefined, undefined, coreSpeech, "initiative", initiativePageActive);
-const dialogueSpeech = new PresentationSpeechOutput(speech, () => currentMode === "dialogue");
-const activeSpeech = (): SpeechController => currentMode === "dialogue" ? speech : experienceSpeech;
+const dialogueSpeech = new PresentationSpeechOutput(speech, () => !document.hidden);
 const voicePreview = new SpeechController(speechClient, {
   onPlaybackChange: () => {},
   onStatusChange: (status) => {
@@ -429,12 +433,12 @@ function stopVoicePreview(): void {
 }
 root.querySelector("#settings-dialog")?.addEventListener("close", stopVoicePreview);
 const syncVoiceSettingsBusy = (): void => voiceSettings?.setDialogueBusy(
-  currentMode === "dialogue" ? dialogueBusy : experienceBusy,
+  dialogueBusy,
 );
 voiceSettings = new VoiceSettingsPanel(root, speechClient, {
+  reconnect: () => { void speech.initialize(); },
   change: (settings) => {
     speech.setVoiceSettings(settings);
-    experienceSpeech.setVoiceSettings(settings);
     initiativeSpeech.setVoiceSettings(settings);
     voicePreview.setVoiceSettings(settings);
   },
@@ -451,40 +455,39 @@ const voiceInput = new PushToTalkController(new TranscriptionClient(), {
     voiceInputStatus = status;
     syncCoreActivity();
     syncInitiative();
-    if (currentMode === "dialogue") {
-      if (status.state === "processing" || status.state === "recording" || status.state === "requesting" || wasRecognizing) {
-        clearQuietInput();
-      }
-      viewer?.setListening(status.state === "recording");
-      if (status.state === "processing" && !document.hidden) viewer?.setQuietInput("recognizing");
+    if (status.state === "processing" || status.state === "recording" || status.state === "requesting" || wasRecognizing) {
+      clearQuietInput();
     }
+    viewer?.setListening(status.state === "recording");
+    if (status.state === "processing" && !document.hidden) viewer?.setQuietInput("recognizing");
     ui.updateVoiceInputStatus(status);
-    experience?.setVoiceStatus(status);
     voiceSettings?.setMicrophoneBusy(["requesting", "recording", "processing"].includes(status.state));
   },
   onMicrophonesChange: (options, selectedDeviceId) => ui.updateMicrophoneOptions(options, selectedDeviceId),
-  onTranscript: (text) => {
-    if (currentMode === "experience") experience?.appendVoiceTranscript(text);
-    else ui.appendVoiceTranscript(text);
-  },
+  onTranscript: (text) => ui.appendVoiceTranscript(text),
   onCharacterState: (state) => viewer?.setState(state),
-  onBeforeRecording: () => { coreSpeech.noteManual(); stopVoicePreview(); activeSpeech().stop(); },
+  onBeforeRecording: () => { coreSpeech.noteManual(); stopVoicePreview(); speech.stop(); },
   onWarning: (message) => ui.addWarning(message),
-  onLatency: (latencyMs) => { if (currentMode === "dialogue") ui.updateLatency("transcription", latencyMs); },
+  onLatency: (latencyMs) => { ui.updateLatency("transcription", latencyMs); },
 });
+const dialogueApi = new DialogueClient();
 const dialogue = new DialogueController(
-  new DialogueClient(),
+  dialogueApi,
   {
     onConnectionChange: (health, errorMessage) => {
       ui.updateDialogueConnection(health, errorMessage);
       sharedVision?.setProvider(health?.provider ?? null);
       sharedDecisionAvailable = health?.persistent_memory_enabled === true;
+      localVisualLearningConfigured = health?.visual_decision_learning_configured === true;
+      sharedVision?.setLocalVisualLearningEnabled(localVisualLearningConfigured && autoMemoryEnabled && motionMemoryEnabled);
       sharedVision?.setDecisionAvailable(sharedDecisionAvailable && motionMemoryEnabled);
-      experience?.setProvider(health?.provider === "ollama" ? "mock" : health?.provider ?? null);
       livingControls?.setDeepAvailable(health?.deep_model_configured === true);
       livingControls?.setModelAvailable(health?.proactive_model_configured === true);
     },
-    onConnectionCheck: (checking) => ui.setDialogueConnectionChecking(checking),
+    onConnectionCheck: (checking) => {
+      if (checking) livingControls?.cancelQuietGap();
+      ui.setDialogueConnectionChecking(checking);
+    },
     onRejectedDraft: (message) => ui.restoreRejectedDraft(message),
     onMessage: (role, text) => ui.appendDialogueMessage(role, text),
     onPartialAssistantMessage: (text) => ui.updateStreamingAssistantMessage(text),
@@ -506,19 +509,17 @@ const dialogue = new DialogueController(
       }
     },
     onCharacterState: (state) => {
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
       if (state === "thinking" || state === "error") performanceTimeline?.clear();
       viewer?.setState(state);
       if (state === "idle") tryRequestedWave();
     },
     onTurnStagePolicy: (policy) => {
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed || !usesActingPolicy()) return;
+      if (!usesActingPolicy()) return;
       turnPolicy = policy;
       viewer?.setStagePreferences(stageFactors(policy));
     },
     onTurnCommitted: (response, userMessage) => {
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
-      sharedVision?.markDecisionCommitted(visualTurnContext, userMessage);
+      if (!autoMemoryEnabled) sharedVision?.markDecisionCommitted(visualTurnContext, userMessage);
       behaviorPanel?.onTurnCommitted();
       const direction = guardSharedFocus(response.stage_direction ?? null,
         sharedVision?.isCurrentVisible(visualTurnContext) ?? false);
@@ -539,7 +540,7 @@ const dialogue = new DialogueController(
         let remainingFrames = 4;
         const confirmDisplay = (): void => {
           displayEvidenceFrame = 0;
-          if (document.hidden || currentMode !== "dialogue" || turnReceipt !== turn || !root.isConnected) return;
+          if (document.hidden || turnReceipt !== turn || !root.isConnected) return;
           const modal = root.querySelector("dialog[open]");
           const selector = modal?.id === "history-dialog"
             ? "#dialogue-log article.is-assistant:not([aria-hidden='true']) > p"
@@ -563,7 +564,6 @@ const dialogue = new DialogueController(
       if (reflectionFrame) cancelAnimationFrame(reflectionFrame);
       reflectionFrame = requestAnimationFrame(() => {
         reflectionFrame = 0;
-        if (currentMode !== "dialogue") return;
         const motion = viewer?.getStageMotion();
         const observed = lastEvent && performance.now() < lastEvent.expires ? lastEvent.name : null;
         const tags = [motion, observed].filter((tag): tag is string => Boolean(tag));
@@ -573,7 +573,6 @@ const dialogue = new DialogueController(
     },
     onPerformancePlan: (performance) => {
       normalPerformance = performance;
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
       performanceTimeline?.prepare(performance);
       ui.updatePerformance(performance);
       if (requestedWave) waveReadyUntil = window.performance.now() + 8000;
@@ -581,8 +580,6 @@ const dialogue = new DialogueController(
       sharedVision?.markCommitted(visualTurnContext);
     },
     onContinuityChange: (continuity) => {
-      normalContinuity = continuity;
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
       viewer?.setEmotionalContinuity(continuity);
       ui.updateEmotionalContinuity(continuity);
     },
@@ -594,7 +591,7 @@ const dialogue = new DialogueController(
         viewer?.setStagePreferences({});
       }
       ui.showDialogueError(message);
-      if (currentMode === "dialogue") ui.addWarning(message);
+      ui.addWarning(message);
     },
     onClearError: () => ui.clearDialogueError(),
     onResponseTiming: (stage, latencyMs) => ui.updateLatency(stage, latencyMs),
@@ -604,6 +601,7 @@ const dialogue = new DialogueController(
       approvedMemories = items;
       livingControls?.updateMemories(items);
       memoryConsolidation?.updateMemories(items);
+      reflectionPanel?.setOwnerPreferences(items);
       turnPolicy = null;
       viewer?.setStagePreferences({});
       void reflectionPanel?.refreshPolicies();
@@ -620,7 +618,6 @@ const dialogue = new DialogueController(
     onAIContext: (trace) => ui.updateAIContext(trace),
     onMemoryError: (message) => ui.updateMemoryOperationError(message),
     onCancelled: () => {
-      if (currentMode !== "dialogue" || !dialoguePresentationAllowed) return;
       performanceTimeline?.clear();
       resetAttention();
       clearRequestedWave();
@@ -636,12 +633,15 @@ const dialogue = new DialogueController(
       ui.showNotice("応答を停止しました。会話履歴と長期記憶には保存していません。");
     },
     onConversationReset: () => {
+      // A new session drops the old conversation and its share-specific
+      // authority. Explicit standing server grants are not session state.
+      semanticNoticeVersion += 1;
+      adaptationNoticeVersion += 1;
       continuousPanel?.reset();
       behaviorPanel?.reset();
       livingControls?.clear();
       turnReceipt = null;
       speechReceipts.clear();
-      normalContinuity = null;
       normalPerformance = null;
       sceneCamera?.stop();
       sharedVision?.clear();
@@ -655,96 +655,14 @@ const dialogue = new DialogueController(
       viewer?.setStagePreferences({});
       resetAttention();
       viewer?.cancelExpressiveMotion();
-      if (currentMode === "dialogue") { performanceTimeline?.clear(); viewer?.resetEmotionalContinuity(); }
+      performanceTimeline?.clear();
+      viewer?.resetEmotionalContinuity();
       ui.resetDialogueConversation();
       ui.showNotice("新しい会話を始めました。前の会話の記憶は消去されています。");
     },
   },
   dialogueSpeech,
 );
-
-experience = new ExperienceController(root.querySelector<HTMLElement>("#experience-workspace")!, {
-  onReply: (text, performance) => {
-    if (currentMode !== "experience") return;
-    experiencePerformance = performance;
-    experienceSpeech.speak(text, performance);
-    performanceTimeline?.prepare(performance);
-    ui.updatePerformance(performance);
-  },
-  onBusyChange: (busy) => {
-    experienceBusy = busy;
-    syncCoreActivity();
-    syncVoiceSettingsBusy();
-    if (busy && currentMode === "experience") { performanceTimeline?.clear(); viewer?.setState("thinking"); }
-    if (!busy && currentMode === "experience" && !["generating", "playing"].includes(experienceSpeechStatus.state)) {
-      viewer?.returnToEmotionalBaseline();
-    }
-  },
-  onFocus: (target) => {
-    if (currentMode !== "experience") return;
-    viewer?.setSceneAttention(target === "window" ? { x: -.3, y: .16 }
-      : target === "letter" ? { x: -.22, y: -.17 } : target === "box" ? { x: -.3, y: -.08 } : null);
-  },
-  onStop: () => {
-    experienceSpeech.stop();
-    if (currentMode === "experience") { performanceTimeline?.clear(); viewer?.returnToEmotionalBaseline(); }
-  },
-  onToggleSpeech: () => {
-    if (currentMode !== "experience") return;
-    if (experiencePerformance) performanceTimeline?.prepare(experiencePerformance);
-    experienceSpeech.toggle();
-  },
-  onMicrophoneToggle: () => { if (currentMode === "experience") voiceInput.toggle(); },
-});
-experience.setVoiceStatus(voiceInputStatus);
-experience.setSpeechStatus(experienceSpeechStatus);
-workspaceModes = new WorkspaceModes(root, experience.avatarSlot, (mode) => {
-  clearQuietInput();
-  stopVoicePreview();
-  if (["requesting", "recording", "processing"].includes(voiceInputStatus.state)) voiceInput.cancel();
-  ui.cancelPendingTranscript();
-  if (currentMode === "dialogue") {
-    dialoguePresentationAllowed = false;
-    dialogueSpeech.suspend();
-    dialogue.cancelResponse();
-    if (visualTurnActive || visualPlaybackContext) speech.discard(true);
-    visualTurnActive = false;
-    visualTurnContext = undefined;
-    visualPlaybackContext = undefined;
-    sceneCamera?.stop();
-    sharedVision?.clear();
-    sharedVision?.close();
-    clearRequestedWave();
-    clearReflection();
-    turnPolicy = null;
-    lastEvent = null;
-    gestureEpoch += 1;
-    viewer?.setStagePreferences({});
-    resetAttention();
-    viewer?.cancelExpressiveMotion();
-  } else experience?.leave();
-  performanceTimeline?.clear();
-  viewer?.resetLipSync();
-  viewer?.setSceneAttention(null);
-  viewer?.resetEmotionalContinuity();
-  currentMode = mode;
-  syncInitiative();
-  viewer?.setCompanionFraming(mode === "experience");
-  ui.updatePerformance(null);
-  delete root.dataset["continuity"];
-  syncVoiceSettingsBusy();
-  if (mode === "experience") {
-    if (!experienceSpeechInitialized) { experienceSpeechInitialized = true; void experienceSpeech.initialize(); }
-    ui.updateSpeechStatus(experienceSpeechStatus);
-    voiceSettings?.setSpeechStatus(experienceSpeechStatus);
-    experience?.enter();
-  } else {
-    if (normalContinuity) { viewer?.setEmotionalContinuity(normalContinuity); ui.updateEmotionalContinuity(normalContinuity); }
-    viewer?.returnToEmotionalBaseline();
-    ui.updateSpeechStatus(normalSpeechStatus);
-    voiceSettings?.setSpeechStatus(normalSpeechStatus);
-  }
-});
 
 function createAvatar(): VRMViewer | null {
   try {
@@ -754,13 +672,11 @@ function createAvatar(): VRMViewer | null {
       onLoadingChange: (loading, progress) => ui.updateLoading(loading, progress),
       onModelLoaded: (diagnostics) => ui.updateModelLoaded(diagnostics),
       onModelMissing: () => ui.updateModelMissing(),
-      onNotice: (message) => ui.showNotice(message),
       onWarning: (message) => ui.addWarning(message),
       onError: (message) => { ui.showError(message); viewer?.setState("error"); },
       onFps: (fps) => ui.updateFps(fps),
       onReducedMotionChange: (enabled, mode) => ui.updateReducedMotion(enabled, mode),
       ...(traceConversationTiming ? { onStageFrame: (sample) => {
-        if (currentMode !== "dialogue") return;
         window.dispatchEvent(new CustomEvent("adaptive:stage-frame", {
           detail: { ...sample, speaking: normalSpeechStatus.state === "playing" },
         }));
@@ -806,7 +722,15 @@ try {
         viewer?.cancelExpressiveMotion();
       }
     }
-  }, (draft) => dialogue.saveSharedDecision(draft));
+  }, (draft) => dialogue.saveSharedDecision(draft), resetAttention, () => {
+    if (visualTurnActive) {
+      dialogueSpeech.suspend();
+      dialogue.cancelResponse();
+    }
+  }, {
+    session: () => dialogue.getSessionId(),
+    revoke: (session, target) => dialogueApi.stopSemanticMemory(session, target),
+  });
   reflectionPanel = new ReflectionPanel(root, (enabled) => {
     dialogue.setReflectionEnabled(enabled);
     if (!enabled) {
@@ -829,19 +753,22 @@ try {
   );
   livingControls = new LivingControls(root, (value) => {
     const input = root.querySelector<HTMLTextAreaElement>("#dialogue-input");
-    if (!input || input.disabled || input.value.trim() || currentMode !== "dialogue" || dialogueBusy) return false;
+    if (!input || input.disabled || input.value.trim() || dialogueBusy) return false;
     input.value = value;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.focus();
     return true;
   }, {
+    onDelivered: (text) => ui.appendInitiative(text),
+    isPlaying: () => initiativeSpeaking,
     canPlay: initiativePageActive,
     onContextChange: syncInitiative,
-    play: (text, authorize, intent) => {
+    play: (text, authorize, intent, onCompleted, rateAdjustment) => {
       const event = presenceCandidate("initiative", "speak", "current-offer", 35_000);
       if (!event || evaluatePerceptionActions([event], presenceSnapshot()).disposition !== "start") return;
       claimPresence(event, "preparing", event.expiresAtMs);
       initiativeSpeaking = true;
+      noteInitiativeCompleted = onCompleted;
       // Apply a small, bounded reaction only after the browser actually starts playback.
       const performance: PerformancePlan = intent === "check_in"
         ? { emotion: "curious", gesture: "head_tilt", intensity: 0.2, voice_style: "neutral", cues: [] }
@@ -853,10 +780,11 @@ try {
         initiativePoseActive = true;
         viewer?.setPerformance(performance);
       }, async (signal) => presenceEffect?.event === event && initiativePageActive()
-        && await authorize(signal) && presenceEffect?.event === event && initiativePageActive());
+        && await authorize(signal) && presenceEffect?.event === event && initiativePageActive(), rateAdjustment);
     },
     stop: () => {
       if (!initiativeSpeaking) return;
+      noteInitiativeCompleted = undefined;
       initiativeSpeech.discard();
       finishInitiative();
     },
@@ -887,8 +815,20 @@ try {
   stageVersion.addEventListener("change", updateStageVersion);
   stagePreview.addEventListener("click", () => {
     const motion = STAGE_MOTIONS.find((item) => item === stageChoice.value);
-    if (motion && !dialogueBusy && viewer?.previewStageMotion(motion)) sharedVision?.close();
-    else stageStatus.textContent = "応答や再生が終わってから試してください。";
+    const activity = presenceSnapshot();
+    if (activity.microphoneBusy || activity.foregroundSpeech || dialogueBusy) {
+      stageStatus.textContent = "録音・応答・読み上げが終わってから試せます。";
+    } else if (!motion || !viewer?.previewStageMotion(motion)) {
+      stageStatus.textContent = viewer && expressive && !viewer.speechIntervalPerformanceEnabled
+        ? "動きが「控えめ」のときは、この演技を休みます。"
+        : "待機中に試してください。";
+    } else {
+      stageStatus.textContent = "";
+      // A capture or observation in progress must keep its own stop actions.
+      if (!cameraActive && !sharedVision?.hasSharedStill) {
+        showMotionPreview(stagePreview, STAGE_MOTION_LABELS[motion], () => viewer?.getStageMotion() === motion);
+      }
+    }
   });
   motionToggle.addEventListener("change", () => {
     expressive = motionToggle.checked;
@@ -899,7 +839,7 @@ try {
   });
   sceneCamera = mountCameraPanel(root.querySelector<HTMLElement>("#character-camera-panel")!, {
     onGesture: (event) => { void reactToPerception(event); },
-    onCapture: (image) => { if (currentMode === "dialogue") void sharedVision?.select(image, "camera"); },
+    onCapture: (image) => { void sharedVision?.select(image, "camera"); },
     onStop: () => {
       cameraActive = false;
       if (lastEvent?.name.startsWith("camera-")) lastEvent = null;
@@ -920,8 +860,9 @@ try {
       sceneCamera?.stop();
       sharedVision?.cancelDisplayCapture();
       stopVoicePreview();
-      speech.stop();
-      experienceSpeech.stop();
+      dialogueSpeech.suspend();
+      if (["requesting", "recording", "processing"].includes(voiceInputStatus.state)) voiceInput.cancel();
+      ui.cancelPendingTranscript();
       coreSpeech.interrupt();
     }
     else void reflectionPanel?.refreshPolicies();
@@ -931,28 +872,32 @@ try {
   composerInput?.addEventListener("input", noteComposing);
   composerInput?.addEventListener("blur", () => { if (composingTimer !== null) clearQuietInput(); });
 
-  const speechControls = "#dialogue-submit, #speech-control, #voice-preview, #experience-workspace button, #living-speak";
+  const speechControls = "#dialogue-submit, #speech-control, #voice-preview, #living-speak";
   root.addEventListener("click", (event) => {
     if (event.isTrusted && event.target instanceof Element && event.target.closest(speechControls)) coreSpeech.prepare();
   }, { capture: true });
   root.addEventListener("keydown", (event) => {
     if (event.isTrusted && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.target instanceof Element &&
-        event.target.matches("#dialogue-input, #experience-input")) coreSpeech.prepare();
+        event.target.matches("#dialogue-input")) coreSpeech.prepare();
   }, { capture: true });
   window.addEventListener("pagehide", () => {
+    livingControls?.cancelQuietGap();
+    sharedVision?.invalidateLearningScope();
     speech.stop();
-    experienceSpeech.stop();
+    noteInitiativeCompleted = undefined;
     initiativeSpeech.discard();
     voicePreview.stop();
     coreSpeech.interrupt();
   });
 
   ui.bind({
-    reconnectDialogue: () => { void dialogue.initialize(true); },
+    reconnectDialogue: () => { void dialogue.initialize(true); void ui.refreshLearningConsents(); },
+    getLearningConsents: () => dialogueApi.getLearningConsents(),
+    updateLearningConsent: (change) => dialogueApi.updateLearningConsent(change),
     loadFile: (file: File) => viewer?.loadFile(file) ?? Promise.resolve(),
     loadDefault: () => viewer?.loadDefaultModel() ?? Promise.resolve(),
     sendMessage: (message: string) => {
-      if (currentMode !== "dialogue" || dialogueBusy) return false;
+      if (dialogueBusy || sharedVision?.prepareQuestion(message)) return false;
       coreSpeech.noteManual();
       stopVoicePreview();
       gestureEpoch += 1;
@@ -963,7 +908,6 @@ try {
       clearReflection();
       turnPolicy = null;
       viewer?.setStagePreferences({});
-      dialoguePresentationAllowed = true;
       resetAttention();
       viewer?.cancelExpressiveMotion();
       clearRequestedWave();
@@ -971,14 +915,26 @@ try {
       const reference = sharedVision?.referenceFor(message);
       const observation = reference?.context;
       visualTurnContext = observation;
-      visualTurnActive = observation !== undefined;
       dialogueSpeech.beginTurn();
       continuousPanel?.trackSession(dialogue.getSessionId());
       livingControls?.clear();
-      turnReceipt = continuousPanel?.isEnabled() ? { response: null, pending: [] } : null;
+      turnReceipt = continuousPanel?.wantsReceipts() ? { response: null, pending: [] } : null;
       const options = livingControls?.turnOptions();
+      const localVisualLearning = localVisualLearningConfigured && autoMemoryEnabled && !reference?.unavailable
+        ? sharedVision?.localVisualLearning() : null;
+      const ownerTextTarget = !localVisualLearning && semanticMemoryEnabled && !reference?.unavailable
+        ? sharedVision?.ownerTextLearningTarget() : null;
+      const ownerTextFocus = ownerTextTarget ? sharedVision?.ownerTextLearningFocus() : null;
+      const sharedLearningTarget = localVisualLearning?.scope ?? ownerTextTarget ??
+        (autoMemoryEnabled ? sharedVision?.learningTarget() : null);
+      visualTurnActive = observation !== undefined || Boolean(sharedLearningTarget);
       const accepted = dialogue.send(message, observation, {
         ...options,
+        ...(sharedLearningTarget ? { shared_learning_target: sharedLearningTarget } : {}),
+        ...(localVisualLearning ? { shared_learning_visual: localVisualLearning.visual } : {}),
+        ...(!sharedLearningTarget && sharedVision?.hasSharedStill ? { shared_learning_quarantined: true } : {}),
+        ...(ownerTextTarget ? { shared_memory_owner_text_external: true } : {}),
+        ...(ownerTextFocus ? { shared_learning_focus: ownerTextFocus } : {}),
         ...(reference?.unavailable ? { unavailable_visual_reference: true } : {}),
         ...(options?.proactive && sharedVision?.hasSharedStill
           ? { proactive: { ...options.proactive, paused: true } } : {}),
@@ -1013,9 +969,46 @@ try {
     setResponseStyle: (style) => dialogue.setResponseStyle(style),
     setDialogueOptions: (options) => {
       motionMemoryEnabled = options.use_persistent_memory !== false;
-      adaptiveMotion = options.adaptive_context === true;
+      adaptiveMotion = options.adaptive_context === true ||
+        options.auto_learn_adaptation === true || options.auto_learn_behavior === true;
+      reflectionPanel?.setDialogueUse(motionMemoryEnabled, adaptiveMotion);
+      const nextAutoMemory = options.auto_learn_memory === true;
+      if (autoMemoryEnabled && !nextAutoMemory) sharedVision?.invalidateLearningScope();
+      autoMemoryEnabled = nextAutoMemory;
+      sharedVision?.setLocalVisualLearningEnabled(localVisualLearningConfigured && autoMemoryEnabled && motionMemoryEnabled);
+      const nextSemantic = nextAutoMemory && options.auto_memory_external === true;
+      if (semanticMemoryEnabled !== nextSemantic) {
+        const version = ++semanticNoticeVersion;
+        if (!nextSemantic) {
+          void dialogueApi.stopSemanticMemory(dialogue.getSessionId()).catch(() => {
+            if (version !== semanticNoticeVersion || semanticMemoryEnabled) return;
+            const note = root.querySelector("#semantic-memory-note");
+            if (note) note.textContent = "停止を確認できませんでした。次の送信からは使用しません。";
+          });
+        }
+      }
+      semanticMemoryEnabled = nextSemantic;
+      sharedVision?.setOwnerTextMemoryAvailable(nextSemantic);
+      const nextBehavior = options.auto_learn_behavior === true;
+      const nextAdaptationScope =
+        options.use_persistent_memory !== false && options.auto_adaptation_external === true
+          ? Number(options.auto_learn_adaptation === true) | (nextBehavior ? 2 : 0) : 0;
+      if (semanticAdaptationScope !== nextAdaptationScope) {
+        const version = ++adaptationNoticeVersion;
+        if (semanticAdaptationScope & ~nextAdaptationScope) {
+          void dialogueApi.stopLearning(dialogue.getSessionId(), "semantic-adaptation").catch(() => {
+            const note = root.querySelector("#semantic-adaptation-note");
+            if (note && version === adaptationNoticeVersion) {
+              note.textContent = "停止を確認できませんでした。次の送信からは新しい設定が適用されます。";
+            }
+          });
+        }
+      }
+      semanticAdaptationScope = nextAdaptationScope;
+      if (autoBehaviorEnabled && !nextBehavior) behaviorPanel?.pauseAutomatic();
+      autoBehaviorEnabled = nextBehavior;
+      continuousPanel?.setBehaviorReceipts(nextBehavior);
       reflectionPanel?.setPolicyOnlyEnabled(adaptiveMotion || continuousPanel?.isEnabled() === true);
-      reflectionPanel?.setMemoryAllowed(motionMemoryEnabled);
       continuousPanel?.setMemoryAllowed(motionMemoryEnabled);
       livingControls?.setMemoryAllowed(motionMemoryEnabled);
       sharedVision?.setDecisionAvailable(sharedDecisionAvailable && motionMemoryEnabled);
@@ -1026,37 +1019,87 @@ try {
       updateMotionPreference();
       dialogue.setDialogueOptions(options);
     },
-    resetConversation: () => { clearQuietInput(); return dialogue.resetConversation(); },
+    inspectSemanticMemory: () => {
+      const note = root.querySelector("#semantic-memory-note");
+      if (!note || !semanticMemoryEnabled) return;
+      const session = dialogue.getSessionId();
+      const version = ++semanticNoticeVersion;
+      note.textContent = "確認中…";
+      void dialogueApi.getSemanticMemoryStatus(session).then(({ status, saved }) => {
+        if (version !== semanticNoticeVersion || !semanticMemoryEnabled || session !== dialogue.getSessionId()) return;
+        if (status === "saved") {
+          note.textContent = `記憶を${saved}件更新しました。`;
+          dialogue.refreshPersistentMemories();
+        } else if (["queued", "reading", "rebuilding", "verifying"].includes(status)) {
+          note.textContent = "会話をもとに記憶を整理しています。";
+        } else if (["idle", "collecting", "no_candidates"].includes(status)) {
+          note.textContent = "今回の記憶更新はありません。";
+        } else {
+          note.textContent = "今回は記憶整理を見送りました。";
+        }
+      }, () => {
+        if (version === semanticNoticeVersion && semanticMemoryEnabled && session === dialogue.getSessionId()) {
+          note.textContent = "記憶整理の状態を確認できませんでした。";
+        }
+      });
+    },
+    inspectSemanticAdaptation: () => {
+      const note = root.querySelector("#semantic-adaptation-note");
+      if (!note || !semanticAdaptationScope) return;
+      const session = dialogue.getSessionId();
+      const version = ++adaptationNoticeVersion;
+      const isCurrent = () => version === adaptationNoticeVersion && session === dialogue.getSessionId();
+      note.textContent = "確認中…";
+      void dialogueApi.getLearningStatus(session, "semantic-adaptation").then(({ status, saved }) => {
+        if (!isCurrent()) return;
+        if (status === "saved") {
+          note.textContent = `接し方やその根拠を${saved}件更新しました。`;
+          dialogue.refreshPersistentMemories();
+          behaviorPanel?.onTurnCommitted();
+        } else if (["queued", "reading", "verifying"].includes(status)) {
+          note.textContent = "接し方を整理しています。";
+        } else {
+          note.textContent = "今回は接し方の更新はありません。";
+        }
+      }, () => {
+        if (isCurrent()) note.textContent = "接し方の整理状況を確認できませんでした。";
+      });
+    },
+    resetConversation: () => {
+      clearQuietInput();
+      const accepted = dialogue.resetConversation();
+      if (accepted) sharedVision?.invalidateLearningScope();
+      return accepted;
+    },
     addPersistentMemory: (content, options) => dialogue.addPersistentMemory(content, options),
     updatePersistentMemory: (memoryId, content, options) =>
       dialogue.updatePersistentMemory(memoryId, content, options),
     approveMemoryCandidate: (candidate, content, replacementId) =>
       dialogue.approveMemoryCandidate(candidate, content, replacementId),
-    deletePersistentMemory: (memoryId: string) => dialogue.deletePersistentMemory(memoryId),
+    deletePersistentMemory: (memoryId, expectedRevision) => dialogue.deletePersistentMemory(memoryId, expectedRevision),
     clearPersistentMemories: () => dialogue.clearPersistentMemories(),
     refreshPersistentMemories: () => dialogue.refreshPersistentMemories(),
     toggleSpeech: () => {
-      if (currentMode !== "dialogue") return;
       stopVoicePreview();
       livingControls?.clear();
       if (normalPerformance) performanceTimeline?.prepare(normalPerformance);
       dialogue.toggleSpeech();
     },
     loadVoices: () => { void voiceSettings?.load(); },
-    toggleVoiceInput: () => voiceInput.toggle(),
+    toggleVoiceInput: () => { livingControls?.cancelQuietGap(); voiceInput.toggle(); },
+    reconnectVoiceInput: () => { void voiceInput.initialize(); },
     selectMicrophone: (deviceId: string) => voiceInput.selectMicrophone(deviceId),
     setVoiceAutoStop: (enabled: boolean) => voiceInput.setAutoStop(enabled),
     setState: (state: CharacterState) => viewer?.setState(state),
     previewPerformance: (performance) => {
-      activeSpeech().stop();
+      speech.stop();
       performanceTimeline?.clear();
       viewer?.setPerformance(performance);
     },
     setReducedMotionMode: (mode) => viewer?.setReducedMotionMode(mode) ?? mode === "reduced",
     restoreAutomaticPerformance: () => {
-      activeSpeech().stop();
+      speech.stop();
       performanceTimeline?.clear();
-      viewer?.setReducedMotionMode("system");
       viewer?.returnToEmotionalBaseline();
     },
     setExpression: (name: string | null, weight: number) => viewer?.setManualExpression(name, weight) ?? false,
@@ -1073,6 +1116,8 @@ try {
   // VRM parsing can block the browser main thread. Settle initial connection checks before
   // automatic loading so a slow model cannot make usable text or audio look offline.
   const connection = Promise.allSettled([dialogue.initialize(), speech.initialize()]);
+  void ui.refreshLearningConsents();
+  window.addEventListener("focus", () => { void ui.refreshLearningConsents(); });
   const modelInitialization = viewer?.loadDefaultModel(connection) ?? connection;
   // Keep microphone discovery out of the first model parse as well.
   void modelInitialization.then(
@@ -1102,9 +1147,6 @@ window.addEventListener(
     sharedVision?.dispose();
     resetAttention();
     dialogue.dispose();
-    experience?.dispose();
-    experienceSpeech.dispose();
-    workspaceModes?.dispose();
     voiceInput.dispose();
     voiceSettings?.dispose();
     performanceTimeline?.dispose();

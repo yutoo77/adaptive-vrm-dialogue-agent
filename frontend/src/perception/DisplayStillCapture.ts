@@ -1,9 +1,14 @@
 const SIDE = 640;
 const MAX_JPEG_BYTES = 768 * 1024;
+const READER_SIDE = 1920;
+export interface SharedStill {
+  readonly analysis: Blob;
+  readonly reader: Blob;
+}
 
-function drawStill(source: CanvasImageSource, width: number, height: number): HTMLCanvasElement {
+function drawStill(source: CanvasImageSource, width: number, height: number, side: number): HTMLCanvasElement {
   if (!width || !height) throw new Error("No image frame.");
-  const scale = Math.min(1, SIDE / Math.max(width, height));
+  const scale = Math.min(1, side / Math.max(width, height));
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
@@ -15,10 +20,10 @@ function drawStill(source: CanvasImageSource, width: number, height: number): HT
   return canvas;
 }
 
-async function encodeStill(canvas: HTMLCanvasElement): Promise<Blob> {
+async function encodeStill(canvas: HTMLCanvasElement, maxBytes: number): Promise<Blob> {
   try {
     return await new Promise<Blob>((resolve, reject) => canvas.toBlob(
-      (image) => image && image.size <= MAX_JPEG_BYTES ? resolve(image) : reject(new Error("Cannot encode image.")),
+      (image) => image && image.size <= maxBytes ? resolve(image) : reject(new Error("Cannot encode image.")),
       "image/jpeg", 0.84,
     ));
   } finally {
@@ -26,8 +31,27 @@ async function encodeStill(canvas: HTMLCanvasElement): Promise<Blob> {
   }
 }
 
-/** Resize and discard metadata before handing one still to the local API. */
-export async function normalizeStill(blob: Blob, signal?: AbortSignal): Promise<Blob> {
+// Both renditions come from the same captured frame. Only the 640px rendition is sendable.
+async function finishStill(canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<SharedStill> {
+  try {
+    signal?.throwIfAborted();
+    if (Math.max(canvas.width, canvas.height) <= SIDE) {
+      const analysis = await encodeStill(canvas, MAX_JPEG_BYTES);
+      return { analysis, reader: analysis };
+    }
+    const analysis = await encodeStill(drawStill(canvas, canvas.width, canvas.height, SIDE), MAX_JPEG_BYTES);
+    signal?.throwIfAborted();
+    // High-entropy pixels may exceed the local preview budget. Keep the validated small copy.
+    const reader = await encodeStill(canvas, 3 * 1024 * 1024).catch(() => analysis);
+    signal?.throwIfAborted();
+    return { analysis, reader };
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+/** Flatten and strip metadata; never make the original file or its name part of a turn. */
+export async function normalizeStill(blob: Blob, signal?: AbortSignal): Promise<SharedStill> {
   signal?.throwIfAborted();
   if (!["image/jpeg", "image/png", "image/webp"].includes(blob.type) || blob.size > 8 * 1024 * 1024) {
     throw new Error("JPEG・PNG・WebPの画像（8MB以下）を選んでください。");
@@ -36,9 +60,7 @@ export async function normalizeStill(blob: Blob, signal?: AbortSignal): Promise<
   try {
     signal?.throwIfAborted();
     if (bitmap.width * bitmap.height > 20_000_000) throw new Error("画像の解像度が大きすぎます。");
-    const image = await encodeStill(drawStill(bitmap, bitmap.width, bitmap.height));
-    signal?.throwIfAborted();
-    return image;
+    return await finishStill(drawStill(bitmap, bitmap.width, bitmap.height, READER_SIDE), signal);
   } finally {
     bitmap.close();
   }
@@ -74,7 +96,7 @@ function untilFirstFrame(video: HTMLVideoElement, track: MediaStreamTrack, signa
 }
 
 /** Call directly from user activation. Never request audio or keep a stream after drawing a frame. */
-export async function captureDisplayStill(signal: AbortSignal): Promise<Blob> {
+export async function captureDisplayStill(signal: AbortSignal): Promise<SharedStill> {
   signal.throwIfAborted();
   const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
   let video: HTMLVideoElement | undefined;
@@ -90,7 +112,7 @@ export async function captureDisplayStill(signal: AbortSignal): Promise<Blob> {
     await untilFirstFrame(video, track, signal);
     signal.throwIfAborted();
     if (track.readyState !== "live") throw new Error("Display track ended.");
-    canvas = drawStill(video, video.videoWidth, video.videoHeight);
+    canvas = drawStill(video, video.videoWidth, video.videoHeight, READER_SIDE);
   } finally {
     for (const track of stream.getTracks()) track.stop();
     if (video) {
@@ -98,7 +120,5 @@ export async function captureDisplayStill(signal: AbortSignal): Promise<Blob> {
       video.srcObject = null;
     }
   }
-  const result = await encodeStill(canvas);
-  signal.throwIfAborted();
-  return result;
+  return finishStill(canvas, signal);
 }

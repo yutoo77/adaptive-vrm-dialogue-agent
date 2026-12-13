@@ -91,6 +91,9 @@ def test_only_a_grounded_past_choice_asks_to_preserve_the_reviewed_reason():
             assert marker in messages[0]["content"]
             assert reason not in messages[0]["content"]
             assert messages[1]["role"] == "user" and reason in messages[1]["content"]
+            incomplete = replace(grounded, relevant_memories=(replace(record, content="選んだもの：緑のランタン"),))
+            instructions = provider._items(message, incomplete, "concise")[0]["content"]
+            assert marker not in instructions and "理由は記録にない" in instructions
             for context in [replace(grounded, shared_decision_turn=False), replace(grounded, relevant_memories=()),
                             replace(grounded, turn_intent="listen")]:
                 assert marker not in provider._items(message, context, "concise")[0]["content"]

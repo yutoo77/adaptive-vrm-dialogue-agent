@@ -23,6 +23,7 @@ AssessmentStatus = Literal["candidate", "insufficient", "conflict", "at_boundary
 MIN_BEHAVIOR_SESSIONS = 2
 MAX_BEHAVIOR_EVIDENCE = 96
 MAX_BEHAVIOR_REFERENCES = 5  # The existing SQLite lineage stores at most five distinct source records.
+_AUTOMATIC_MIN_WEIGHT = 6  # Two clear or three consistently tentative deliveries; never a single vote.
 
 _LEVELS: tuple[Level, ...] = ("less", "normal", "more")
 _MODES: dict[BehaviorAxis, tuple[GuidanceMode | None, ...]] = {
@@ -40,7 +41,7 @@ class BehaviorTarget(BaseModel):
 
 
 class BehaviorEvidence(BaseModel):
-    """Approved typed feedback, not a copy of a conversation or delivery acknowledgement."""
+    """Typed owner feedback, not a copy of a conversation or delivery acknowledgement."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -49,6 +50,10 @@ class BehaviorEvidence(BaseModel):
     target: BehaviorTarget
     direction: BehaviorDirection
     observed_step: BehaviorStep | None
+    # Separate from the session pseudonym; absent on legacy records and manually reviewed evidence.
+    delivery_key: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None
+    automatic: bool = False
+    strength: Literal["clear", "tentative"] = "clear"
 
 
 class BehaviorProjection(BaseModel):
@@ -103,19 +108,24 @@ def behavior_step(target: BehaviorTarget, projection: BehaviorProjection) -> int
 
 @dataclass(frozen=True, slots=True)
 class _Vote:
-    session_key: str
+    key: str
     rows: tuple[BehaviorEvidence, ...]
 
     @property
     def directions(self) -> set[BehaviorDirection]:
         return {row.direction for row in self.rows}
 
+    @property
+    def weight(self) -> int:
+        return max(3 if row.strength == "clear" else 2 for row in self.rows)
 
-def _votes(rows: Sequence[BehaviorEvidence]) -> tuple[_Vote, ...]:
+
+def _votes(rows: Sequence[BehaviorEvidence], *, delivered: bool = False) -> tuple[_Vote, ...]:
     grouped: dict[str, list[BehaviorEvidence]] = {}
-    for row in sorted(rows, key=lambda row: (row.session_key, row.ref.id)):
-        grouped.setdefault(row.session_key, []).append(row)
-    return tuple(_Vote(session, tuple(variants)) for session, variants in grouped.items())
+    for row in sorted(rows, key=lambda row: (row.session_key, row.strength != "clear", row.ref.id)):
+        key = "delivery:" + row.delivery_key if delivered and row.delivery_key else "session:" + row.session_key
+        grouped.setdefault(key, []).append(row)
+    return tuple(_Vote(key, tuple(variants)) for key, variants in grouped.items())
 
 
 def _one_ref_each(votes: Sequence[_Vote], direction: BehaviorDirection | None = None) -> tuple[MemorySourceRef, ...]:
@@ -125,12 +135,15 @@ def _one_ref_each(votes: Sequence[_Vote], direction: BehaviorDirection | None = 
 
 def _judge(
     target: BehaviorTarget, *, before: int, observed: int, votes: tuple[_Vote, ...], excluded: int,
-    keep_only: bool = False,
+    keep_only: bool = False, weighted: bool = False,
 ) -> BehaviorAssessment:
     directions: tuple[BehaviorDirection, ...] = ("less", "more", "keep")
     if keep_only:
         directions = ("keep",)
-    counts = {direction: sum(vote.directions == {direction} for vote in votes) for direction in directions}
+    counts = {
+        direction: sum((vote.weight if weighted else 1) for vote in votes if vote.directions == {direction})
+        for direction in directions
+    }
     leading = max(directions, key=counts.__getitem__) if votes else None
     supports = tuple(vote for vote in votes if vote.directions == {leading})
     opposes = tuple(vote for vote in votes if vote.directions - {leading})
@@ -138,7 +151,7 @@ def _judge(
     after = None
     if opposes:
         status = "conflict"
-    elif len(supports) >= MIN_BEHAVIOR_SESSIONS:
+    elif leading is not None and counts[leading] >= (_AUTOMATIC_MIN_WEIGHT if weighted else MIN_BEHAVIOR_SESSIONS):
         if leading == "keep":
             status, after = ("neutral_keep", None) if observed == default_step(target.axis) else (
                 "candidate", observed,
@@ -173,6 +186,12 @@ def assess_behavior(
     not votes about the current action. The caller supplies the current authorized
     evidence window, excluding already-consumed or revoked records.
     """
+    return _assess(target, current_step, evidence, weighted=False)
+
+
+def _assess(
+    target: BehaviorTarget, current_step: int | None, evidence: Sequence[BehaviorEvidence], *, weighted: bool,
+) -> BehaviorAssessment:
     before = default_step(target.axis) if current_step is None else current_step
     project_behavior(target, before)  # Reject invalid input even if the inputs include no matching evidence.
     if len(evidence) > MAX_BEHAVIOR_EVIDENCE:
@@ -194,12 +213,12 @@ def assess_behavior(
     def at(step: int, *, keep_only: bool = False) -> BehaviorAssessment:
         rows = tuple(row for row in matching if row.observed_step == step)
         return _judge(
-            target, before=before, observed=step, votes=_votes(rows), excluded=len(evidence) - len(rows),
-            keep_only=keep_only,
+            target, before=before, observed=step, votes=_votes(rows, delivered=weighted),
+            excluded=len(evidence) - len(rows), keep_only=keep_only, weighted=weighted,
         )
 
     baseline = at(before)
-    if current_step is not None or baseline.status == "conflict":
+    if (current_step is not None and not weighted) or baseline.status == "conflict":
         return baseline
 
     # With no saved policy, repeated praise of the *same concretely delivered*
@@ -207,18 +226,18 @@ def assess_behavior(
     observed_keeps = tuple(sorted({
         row.observed_step for row in matching
         if row.observed_step is not None and row.observed_step != before and row.direction == "keep"
-    }))
+    })) if current_step is None else ()
     candidates = (baseline, *(at(step, keep_only=True) for step in observed_keeps))
     proposed = next((item for item in candidates if item.after_step is not None), None)
     if proposed and proposed.after_step is not None:
         counterexamples = tuple(row for row in matching if _opposes_step(row, proposed.after_step))
-        opposition = _votes(counterexamples)
+        opposition = _votes(counterexamples, delivered=weighted)
         if opposition:
-            opposing_keys = {vote.session_key for vote in opposition}
+            opposing_keys = {vote.key for vote in opposition}
             observed = tuple(row for row in matching if row.observed_step == proposed.observed_step)
             reviewers = tuple(
-                vote for vote in _votes(observed)
-                if vote.directions == {proposed.direction} and vote.session_key not in opposing_keys
+                vote for vote in _votes(observed, delivered=weighted)
+                if vote.directions == {proposed.direction} and vote.key not in opposing_keys
             )
             return proposed.model_copy(update={
                 "status": "conflict", "after_step": None, "projection": None,
@@ -228,3 +247,15 @@ def assess_behavior(
             })
         return proposed
     return max(candidates, key=lambda item: (item.status == "conflict", item.supporting_sessions))
+
+
+def assess_automatic_behavior(
+    target: BehaviorTarget, current_step: int | None, evidence: Sequence[BehaviorEvidence],
+) -> BehaviorAssessment:
+    """Accumulate only comparable witnessed deliveries, with conservative votes for legacy rows."""
+    matching = tuple(row for row in evidence if row.target == target and row.automatic)
+    with_delivery = {row.session_key for row in matching if row.delivery_key}
+    # Do not treat a legacy receipt as independent of new deliveries in the
+    # same session: the legacy row has no delivery identity to prove it.
+    eligible = tuple(row for row in matching if row.delivery_key or row.session_key not in with_delivery)
+    return _assess(target, current_step, eligible, weighted=True)

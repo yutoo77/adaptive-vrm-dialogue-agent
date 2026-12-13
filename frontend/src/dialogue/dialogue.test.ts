@@ -207,6 +207,228 @@ function createCallbacks() {
   };
 }
 
+describe("dialogue stream deadlines", () => {
+  const start = { type: "start", request_id: "request-1", provider: "ollama", model: "local-test" };
+  const textDelta = (delta: string) => ({ type: "text_delta", delta, elapsed_ms: 0 });
+  const complete = { type: "complete", response: RESPONSE };
+
+  function streamCase(
+    events: ReadonlyArray<readonly [milliseconds: number, event: unknown]>,
+    health?: object,
+    timingHeader?: string,
+    headerDelayMs = 0,
+  ) {
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).endsWith("/health")) return Response.json(health ?? READY_HEALTH);
+      if (headerDelayMs) await new Promise<void>(resolve => setTimeout(resolve, headerDelayMs));
+      const encoder = new TextEncoder();
+      let runs: ReturnType<typeof setTimeout>[] = [];
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const abort = (): void => {
+            for (const run of runs) clearTimeout(run);
+            runs = [];
+            controller.error(init?.signal?.reason);
+          };
+          if (init?.signal?.aborted) {
+            abort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", abort, { once: true });
+          runs = events.map(([milliseconds, event], position) => setTimeout(() => {
+            controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
+            if (event === complete && position === events.length - 1) {
+              init?.signal?.removeEventListener("abort", abort);
+              controller.close();
+            }
+          }, milliseconds));
+        },
+        cancel() {
+          for (const run of runs) clearTimeout(run);
+        },
+      });
+      return new Response(stream, { headers: {
+        "Content-Type": "application/x-ndjson",
+        ...(timingHeader !== undefined ? { "X-Adaptive-Dialogue-Timing": timingHeader } : {}),
+      } });
+    });
+    return new DialogueClient(fetchMock);
+  }
+
+  it("allows a cold Ollama turn to start after 35 seconds under the announced budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = streamCase([[0, start], [49_000, textDelta("一文目。")], [59_000, complete]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 90_000, idle_ms: 25_000 },
+      });
+      await client.getHealth();
+      const onDelta = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta,
+        undefined, { expected_provider: "ollama" }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(59_000);
+      await expect(done).resolves.toEqual(RESPONSE);
+      expect(onDelta).toHaveBeenCalledWith("一文目。");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a healthy stream alive past 35 seconds even with an older health response", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = streamCase([[0, start], [14_000, textDelta("一文目。")],
+        [28_000, textDelta("二文目。")], [42_000, textDelta("三文目。")], [45_000, complete]]);
+      const onDelta = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(45_000);
+      await expect(done).resolves.toEqual(RESPONSE);
+      expect(onDelta).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses a valid live stream budget instead of a stale cached budget for the same provider", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const client = streamCase([[0, start], [49_000, textDelta("一文目。")], [58_000, complete]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 28_000, idle_ms: 15_000 },
+      }, "90000,30000", 2_000);
+      await client.getHealth();
+      const onDelta = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta,
+        undefined, { expected_provider: "ollama" }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(done).resolves.toEqual(RESPONSE);
+      expect(onDelta).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a finite first-text deadline if the timing header is invalid", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = streamCase([[0, start], [45_000, textDelta("遅れた応答。")]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 30_000, idle_ms: 15_000 },
+      }, "999999,1000");
+      await client.getHealth();
+      const onDelta = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(35_000);
+      await expect(done).resolves.toMatchObject({ code: "client_timeout" });
+      expect(onDelta).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not extend the progress watchdog for whitespace-only events", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = streamCase([[0, start], [1_000, textDelta("一文目。")],
+        [13_000, textDelta(" ")], [19_000, textDelta("\n")]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 90_000, idle_ms: 20_000 },
+      });
+      await client.getHealth();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", vi.fn())
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(21_000);
+      await expect(done).resolves.toMatchObject({ code: "client_timeout", message: "応答の受信が途中で止まりました。" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts actual stage cues without mistaking them for more dialogue text", async () => {
+    vi.useFakeTimers();
+    try {
+      const cue = (segment_index: number, text: string) => ({
+        type: "stage_cue", segment_index, text, direction: { intent: "empathy", intensity: 0.4 },
+      });
+      const client = streamCase([[0, start], [1_000, textDelta("一文目。二文目。")],
+        [13_000, cue(0, "一文目。")], [19_000, cue(1, "二文目。")]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 90_000, idle_ms: 20_000 },
+      });
+      await client.getHealth();
+      const onCue = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", vi.fn(),
+        undefined, undefined, onCue).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(onCue).toHaveBeenCalledTimes(2);
+      await expect(done).resolves.toMatchObject({ code: "client_timeout", message: "応答の受信が途中で止まりました。" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still enforces the whole-turn ceiling even with continual meaningful progress", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const client = streamCase([[0, start], [8_000, textDelta("一。")],
+        [16_000, textDelta("二。")], [24_000, textDelta("三。")], [32_000, textDelta("四。")],
+        [40_000, textDelta("五。")], [48_000, complete]], {
+        ...READY_HEALTH, provider: "ollama",
+        dialogue_timing: { total_ms: 90_000, idle_ms: 12_000 },
+      }, "40000,12000", 2_000);
+      await client.getHealth();
+      const onDelta = vi.fn();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(45_000);
+      await expect(done).resolves.toMatchObject({ code: "client_timeout", message: "応答を完了できる時間を超えました。" });
+      expect(onDelta).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds an unanswered fetch independently from a cold model after stream headers", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new DialogueClient((_url, request) => new Promise((_resolve, reject) => {
+        request?.signal?.addEventListener("abort", () => reject(request.signal?.reason), { once: true });
+      }));
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", vi.fn())
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(done).resolves.toMatchObject({ code: "client_timeout", message: "Backendとの通信を開始できませんでした。" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives explicit cancellation precedence and cleans up its progress and hard timers", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = streamCase([[0, start], [100, textDelta("一文目。")], [20_000, complete]]);
+      const onDelta = vi.fn();
+      const owner = new AbortController();
+      const done = client.streamMessage("続き", "session-test-alpha", "balanced", onDelta, owner.signal)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(100);
+      owner.abort();
+      await expect(done).resolves.toMatchObject({ name: "AbortError" });
+      expect(onDelta).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 it("validates the versioned character profile in backend health", async () => {
   const fetchMock = vi.fn(async () => new Response(JSON.stringify(READY_HEALTH), { status: 200 }));
   const client = new DialogueClient(fetchMock, "/api", 1000);
@@ -356,6 +578,25 @@ it.each([true, false])("negotiates early stage and speech rate without letting l
   }
 });
 
+it.each([true, false])("negotiates the rate for behavior learning without the legacy context toggle (%s)", async (memoryEnabled) => {
+  const stream = [
+    { type: "start", request_id: "rate-learning", provider: "mock", model: "mock-v1" },
+    { type: "turn_pacing", gap_ms: 0, speed_percent: 92, speed_source: "approved" },
+    { type: "text_delta", elapsed_ms: 1, delta: "最初の文。" },
+    { type: "complete", response: RESPONSE },
+  ].map(event => JSON.stringify(event)).join("\n");
+  const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body));
+    expect(request.speech_rate_adaptation).toBe(memoryEnabled ? true : undefined);
+    expect(request.adaptive_context).not.toBe(true);
+    return new Response(stream);
+  });
+  const cadence = vi.fn();
+  await new DialogueClient(fetch).streamMessage("テスト", "session-test-alpha", "balanced", vi.fn(),
+    undefined, { use_persistent_memory: memoryEnabled, auto_learn_behavior: true }, undefined, cadence);
+  expect(cadence).toHaveBeenCalledTimes(memoryEnabled ? 1 : 0);
+});
+
 it("turns a typed stream error event into a safe actionable error", async () => {
   const fetchMock = vi.fn(async () =>
     new Response(
@@ -427,7 +668,7 @@ it("validates persistent memory CRUD responses", async () => {
         status: 200,
       });
     }
-    if (path.endsWith(MEMORY_ITEM.id) && init?.method === "DELETE") {
+    if (path === `/api/memories/${MEMORY_ITEM.id}?expected_revision=8` && init?.method === "DELETE") {
       return new Response(JSON.stringify({ id: MEMORY_ITEM.id, deleted: true }), { status: 200 });
     }
     return new Response(JSON.stringify({ deleted_count: 1 }), { status: 200 });
@@ -437,8 +678,22 @@ it("validates persistent memory CRUD responses", async () => {
   await expect(client.listMemories()).resolves.toMatchObject({ total: 1 });
   await expect(client.createMemory("好きな色は青")).resolves.toMatchObject({ created: true });
   await expect(client.updateMemory(MEMORY_ITEM.id, "青が好き")).resolves.toMatchObject({ created: false });
-  await expect(client.deleteMemory(MEMORY_ITEM.id)).resolves.toMatchObject({ deleted: true });
+  await expect(client.deleteMemory(MEMORY_ITEM.id, undefined, 8)).resolves.toMatchObject({ deleted: true });
   await expect(client.clearMemories()).resolves.toEqual({ deleted_count: 1 });
+});
+
+it("retains an owner-edited visual decision without accepting ungrounded automatic entries", async () => {
+  const marker = { origin: "owner_edit_protected", signals: [], decision_provenance: "local_visual_grounded" };
+  const item = { ...MEMORY_ITEM, automatic_evidence: marker };
+  const client = new DialogueClient(async (_input, init) => Response.json(
+    init?.method === "PATCH" ? { item, created: false } : { items: [item], total: 1 },
+  ), "/api", 1000);
+  await expect(client.updateMemory(item.id, item.content)).resolves.toMatchObject({ item });
+  await expect(client.listMemories()).resolves.toMatchObject({ items: [item] });
+  marker.decision_provenance = "consented_owner_text";
+  await expect(client.listMemories()).rejects.toThrow();
+  marker.origin = "owner_statement";
+  await expect(client.listMemories()).rejects.toThrow();
 });
 
 it("submits only the explicitly approved shared decision text", async () => {
@@ -452,6 +707,19 @@ it("submits only the explicitly approved shared decision text", async () => {
   const client = new DialogueClient(fetchMock, "/api", 1000);
   const draftWithExtra = { ...draft, pixels: "never send this", assistantGuess: "never send this" };
   await expect(client.createSharedDecision(draftWithExtra)).resolves.toMatchObject({ created: true });
+});
+
+it("revokes a retired owner-text learning scope without sending evidence or cancelling unrelated scopes", async () => {
+  const target = "bce2a292-8cd8-4bb1-9ec7-c20ee9ad05c4";
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(input)).toBe("/api/dialogue/sessions/session-test-alpha/semantic-memory?shared_learning_target=" + target);
+    expect(init).toMatchObject({ method: "DELETE", keepalive: true });
+    expect(init?.body).toBeUndefined();
+    return new Response(null, { status: 204 });
+  });
+  const client = new DialogueClient(fetchMock, "/api", 1000);
+  await expect(client.stopSemanticMemory("session-test-alpha", target)).resolves.toBeUndefined();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
 it("uses the backend public error instead of leaking an unknown payload", async () => {
@@ -610,6 +878,91 @@ describe("DialogueController", () => {
     ]);
     expect(observed.states).toContain("speaking");
     controller.dispose();
+  });
+
+  it("stops only the voice mid-turn without replaying partial text or cancelling the response", async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const cancelActiveDialogue = vi.fn();
+    const gateway: DialogueGateway = {
+      ...MEMORY_GATEWAY, getHealth: async () => READY_HEALTH, sendMessage: async () => RESPONSE,
+      streamMessage: async (_message, _sessionId, _style, onTextDelta) => {
+        onTextDelta("こん"); await gate; onTextDelta("にちは。"); return RESPONSE;
+      },
+      cancelActiveDialogue,
+      resetSession: async sessionId => ({ session_id: sessionId, cleared_turns: 0, cleared_emotional_state: false }),
+    };
+    const speech = { speak: vi.fn(), beginStreaming: vi.fn(), appendStreamingText: vi.fn(), completeStreaming: vi.fn(),
+      stop: vi.fn(), toggle: vi.fn(), dispose: vi.fn(), discard: vi.fn() };
+    const observed = createCallbacks();
+    const controller = new DialogueController(gateway, observed.callbacks, speech);
+    await controller.initialize();
+    expect(controller.send("テスト")).toBe(true);
+    await vi.waitFor(() => expect(speech.appendStreamingText).toHaveBeenCalledWith("こん"));
+    speech.stop.mockClear();
+    controller.toggleSpeech();
+    expect(speech.stop).toHaveBeenCalledOnce();
+    expect(speech.toggle).not.toHaveBeenCalled();
+    expect(cancelActiveDialogue).not.toHaveBeenCalled();
+    expect(observed.busy.at(-1)).toBe(true);
+    finish();
+    await vi.waitFor(() => expect(observed.completedAssistantMessages).toEqual(["こんにちは。"]));
+    expect(observed.errors).toEqual([]);
+    controller.dispose();
+  });
+
+  it("discards a backend-cancelled NDJSON turn, offering only an explicit retry", async () => {
+    const firstDraft = "前の決定を教えて";
+    const requests: string[] = [];
+    const client = new DialogueClient(async (input, init) => {
+      if (String(input).endsWith("/health")) {
+        return Response.json({ ...READY_HEALTH, persistent_memory_enabled: false });
+      }
+      expect(String(input)).toBe("/api/dialogue/stream");
+      const body = JSON.parse(String(init?.body)) as { message: string };
+      requests.push(body.message);
+      return new Response([
+        { type: "start", request_id: "request-1", provider: "mock", model: "mock-v1" },
+        { type: "text_delta", delta: requests.length === 1 ? "確定前の文。" : RESPONSE.reply, elapsed_ms: 1 },
+        ...(requests.length === 1 ? [{
+          type: "error",
+          error: { code: "dialogue_cancelled", message: "応答生成を停止しました。", request_id: "request-1" },
+        }] : []),
+        { type: "complete", response: RESPONSE },
+      ].map(event => JSON.stringify(event)).join("\n") + "\n");
+    });
+    const speech = { speak: vi.fn(), beginStreaming: vi.fn(), appendStreamingText: vi.fn(), completeStreaming: vi.fn(),
+      stop: vi.fn(), toggle: vi.fn(), dispose: vi.fn(), discard: vi.fn() };
+    const observed = createCallbacks();
+    const rejected = vi.fn();
+    const committed = vi.fn();
+    const controller = new DialogueController(client, {
+      ...observed.callbacks, onRejectedDraft: rejected, onTurnCommitted: committed,
+    }, speech);
+    try {
+      await controller.initialize();
+      expect(controller.send(firstDraft)).toBe(true);
+      await vi.waitFor(() => expect(observed.busy.at(-1)).toBe(false));
+      expect(speech.appendStreamingText).toHaveBeenCalledExactlyOnceWith("確定前の文。");
+      expect(speech.discard).toHaveBeenCalledExactlyOnceWith(true);
+      expect(speech.completeStreaming).not.toHaveBeenCalled();
+      expect(observed.partialDiscards).toBe(2);
+      expect(observed.completedAssistantMessages).toEqual([]);
+      expect(observed.cancellations).toBe(1);
+      expect(observed.states.at(-1)).toBe("idle");
+      expect(observed.errors).toEqual([]);
+      expect(committed).not.toHaveBeenCalled();
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(firstDraft);
+      expect(requests).toEqual([firstDraft]);
+
+      expect(controller.send(firstDraft)).toBe(true);
+      await vi.waitFor(() => expect(observed.completedAssistantMessages).toEqual([RESPONSE.reply]));
+      expect(requests).toEqual([firstDraft, firstDraft]);
+      expect(committed).toHaveBeenCalledOnce();
+      expect(speech.completeStreaming).toHaveBeenCalledOnce();
+    } finally {
+      controller.dispose();
+    }
   });
 
   it("cancels an active response without adding an assistant message or error", async () => {
@@ -879,7 +1232,7 @@ describe("DialogueController", () => {
     await vi.waitFor(() => expect(observed.memoryBusy).toEqual([true, false]));
 
     expect(observed.persistentMemories.at(-1)).toEqual([{ ...MEMORY_ITEM, content: "好きな色は青" }]);
-    expect(observed.memoryNotices).toEqual(["長期記憶へ追加しました。"]);
+    expect(observed.memoryNotices).toEqual(["記憶を追加しました。"]);
     controller.dispose();
   });
 

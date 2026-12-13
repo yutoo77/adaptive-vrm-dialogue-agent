@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -289,6 +290,7 @@ def bounded_jpeg(image: bytes) -> bool:
 def vision_router(
     provider: VisionProvider | None, timeout_seconds: float, inference_lane: asyncio.Lock | None = None,
     *, external_provider: VisionProvider | None = None,
+    observation_receipt: Callable[[str, list[dict[str, object]]], str] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/vision")
     lane = inference_lane if inference_lane is not None else asyncio.Lock()
@@ -317,14 +319,26 @@ def vision_router(
     @router.post("/observe", response_model=VisualObservation)
     async def observe(request: Request, response: Response) -> VisualObservation:
         response.headers["Cache-Control"] = "no-store"
-        return await observe_once(request, provider, external=False, timeout=timeout_seconds)
+        observation = await observe_once(request, provider, external=False, timeout=timeout_seconds)
+        seal_observation(response, observation, "local")
+        return observation
 
     @router.post("/observe/external", response_model=VisualObservation)
     async def observe_external(request: Request, response: Response) -> VisualObservation:
         response.headers["Cache-Control"] = "no-store"
         if request.headers.get("x-image-consent") != "explicit-v1":
             raise HTTPException(403, "外部への画像送信は画像ごとの明示的な許可が必要です。")
-        return await observe_once(request, external_provider, external=True, timeout=EXTERNAL_VISION_TIMEOUT_SECONDS)
+        observation = await observe_once(
+            request, external_provider, external=True, timeout=EXTERNAL_VISION_TIMEOUT_SECONDS,
+        )
+        seal_observation(response, observation, "external")
+        return observation
+
+    def seal_observation(response: Response, observation: VisualObservation, source: str) -> None:
+        if observation_receipt is not None and observation.visibility == "visible" and observation.objects:
+            response.headers["X-Adaptive-Vision-Receipt"] = observation_receipt(
+                source, [item.model_dump() for item in observation.objects],
+            )
 
     async def observe_once(
         request: Request, observer: VisionProvider | None, *, external: bool, timeout: float,

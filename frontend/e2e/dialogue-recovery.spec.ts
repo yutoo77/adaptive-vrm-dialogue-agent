@@ -17,12 +17,12 @@ test("can write offline, reconnect in place and choose when the draft is sent", 
   await expect(reconnect).toBeInViewport();
   await expect(input).toBeEnabled();
   await input.fill("こんにちは。接続を待ちながら書いた文です。");
-  await expect(send).toBeDisabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeDisabled();
   await input.press("Enter");
   expect(sends).toBe(0);
   offline = false;
   await reconnect.click();
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await expect(reconnect).toBeHidden();
   await expect(input).toHaveValue("こんにちは。接続を待ちながら書いた文です。");
   expect(sends).toBe(0);
@@ -54,7 +54,7 @@ test("changing providers blocks the old request and returns the draft without du
   expect(seen).toEqual(["mock"]);
   changed = false;
   await reconnect.click();
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   expect(seen).toEqual(["mock"]);
   await send.click();
   await expect(page.locator("#dialogue-log .is-assistant:not(.is-streaming)")).toHaveCount(1);
@@ -73,7 +73,7 @@ test("3D initialization failure still leaves a working text conversation", async
   await expect(page.locator("#fatal-panel")).toContainText("会話はそのまま続けられます");
   await expect(page.locator("#empty-guide")).toBeHidden();
   const send = page.getByRole("button", { name: "送信", exact: true });
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await page.getByLabel("メッセージ", { exact: true }).fill("こんにちは");
   await send.click();
   await expect(page.locator("#current-utterance")).toContainText("今日はどんなことを話そうか");
@@ -94,7 +94,7 @@ test("losing the connection during a turn never retries an uncertain request", a
   await expect(page.locator("#dialogue-log .is-user")).toHaveCount(1);
   await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(0);
   await page.getByRole("button", { name: "再接続", exact: true }).click();
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   expect(attempts).toBe(1);
   await input.fill("こんにちは");
   await send.click();

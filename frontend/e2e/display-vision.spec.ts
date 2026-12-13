@@ -92,12 +92,20 @@ test("captures one screen preview and asks separately before sending image or ob
   expect(localRequests + imageRequests).toBe(0);
 
   const external = page.locator("#vision-external-observe");
+  await page.locator("#vision-permissions > summary").click();
   await expect(external).toBeVisible();
   await expect(external).toBeDisabled();
   await page.locator("#vision-observe").click();
   await expect(page.locator("#vision-status")).toHaveText("ローカルの合成画面");
   expect(localRequests).toBe(1);
   expect(imageRequests).toBe(0);
+  await page.locator("#vision-permissions > summary").click();
+  await page.locator("#vision-external-row > summary").click();
+  await page.locator("#vision-external-consent").check();
+  await page.locator("#vision-external-row > summary").click();
+  await expect(page.locator("#vision-external-consent")).not.toBeChecked();
+  await expect(external).toBeDisabled();
+  await page.locator("#vision-external-row > summary").click();
   await page.locator("#vision-external-consent").check();
   await external.click();
   await expect(page.locator("#vision-status")).toHaveText("OpenAIで確認：外部経由の合成画面");
@@ -118,8 +126,9 @@ test("captures one screen preview and asks separately before sending image or ob
   }
   await page.locator("#vision-close").click();
   expect((await sendAboutScreen()).visual_context).toBeUndefined();
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await page.locator("#vision-open").click();
+  await page.locator("#vision-permissions > summary").click();
   await descriptionConsent.check();
   await page.locator("#vision-close").click();
   expect((await sendAboutScreen()).visual_context).toMatchObject({
@@ -129,7 +138,7 @@ test("captures one screen preview and asks separately before sending image or ob
       details: [{ kind: "layout", region: "left", detail: "展示資料の見出し" }],
     },
   });
-  await expect(send).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   await page.locator("#vision-open").click();
   await page.locator("#vision-clear").click();
   await expect(preview).toBeHidden();

@@ -1,0 +1,359 @@
+/* A stable conversation axis. Only full desktop inspection changes the lens. */
+.app-shell {
+  font-family: "Noto Sans JP", "Hiragino Sans", Meiryo, sans-serif;
+  --room-dock: 180px;
+  --side: clamp(320px,34vw,635px);
+  --edge: clamp(22px,2.4vw,50px);
+  --safe: max(18px,env(safe-area-inset-bottom));
+}
+#app .app-header { top:max(22px, env(safe-area-inset-top)); left:var(--edge); right:var(--edge) }
+#app .room-tools { align-items:center; gap:1px }
+#app .room-tools :is(#room-bookmark,#history-open,#settings-open) {
+  display:grid; place-items:center; padding:0; width:44px; height:44px; min-height:44px; cursor:pointer;
+}
+#app .room-tools .ui-icon {width:20px;height:20px}
+/* The line and the controls belong to separate planes: extending a line
+   never changes the camera or pushes the composer. */
+#app .room-tools {position:relative;background:none;box-shadow:none;color:var(--room-ink)}
+#app .room-tools button {filter:drop-shadow(0 1px 1px #fff8)}
+#app .room-tools button:hover, #app #keyboard-toggle:hover { background:#fff9 }
+#app .room-tools #room-menu {display:none}
+@media(min-width:861px) {
+  #app .app-header {top:max(7.8dvh,env(safe-area-inset-top))}
+}
+@media(max-width:860px) {
+  #app .app-header {top:max(10px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right))}
+}
+@media(max-height:580px) and (max-width:860px), (max-width:340px) {
+  #app .room-tools #room-menu {display:grid;place-items:center;background:var(--room-paper);width:44px;height:44px;padding:0;border-radius:50%;border:0}
+  #app .room-tools:not([data-expanded]) > :not(#room-menu) {display:none}
+  #app .room-tools[data-expanded] {background:var(--room-paper);box-shadow:var(--room-shadow)}
+}
+#dialogue-workspace {
+  --words-y:24dvh;
+  --words-x:51vw;
+  --line-width:min(24.6vw,16em);
+  --type-size:clamp(21px,1.85vw,28px);
+  --lines:4;
+  --leading:1.78;
+  --ink:var(--room-ink);
+}
+#dialogue-workspace .dialogue-dock {
+  margin:0 auto var(--safe); gap:0; box-shadow:none; background:none;
+}
+#dialogue-workspace .dialogue-dock .caption-lane {
+  position:fixed; top:var(--words-y); left:var(--words-x); bottom:auto;
+  width:auto; height:auto; overflow:visible; pointer-events:none;
+}
+#dialogue-workspace .caption-lane:has(#living-offer:not([hidden])) { display:block }
+#dialogue-workspace .caption-line {
+  position:relative; isolation:isolate; margin:0; flex-flow:column; align-items:flex-start;
+  padding:0; gap:0; box-shadow:none; background:none; border:0; border-radius:0;
+  font-size:var(--type-size); width:var(--line-width); max-width:none; color:var(--ink);
+}
+#dialogue-workspace .caption-line::before {
+  content:""; position:absolute; inset:-13dvh -4vw -10dvh -6vw; pointer-events:none; z-index:-1;
+  background:linear-gradient(90deg,transparent,#fffef83d 31%,#fffef849 76%,transparent);
+  mask-image:linear-gradient(transparent,#000 40%,#000 60%,transparent);
+}
+#dialogue-workspace .caption-line:has(#living-offer:not([hidden])) #current-utterance,
+#dialogue-workspace .caption-line:has(#current-utterance[data-empty]) #speech-control[data-action="replay"],
+#dialogue-workspace .caption-line:has(#current-utterance:empty):has(#living-offer[hidden]):not(:has([data-action="stop"])) { display:none }
+#dialogue-workspace .scene-utterance { display:block; width:100% }
+#dialogue-workspace :is(.scene-utterance p,#living-offer-use,.living-caption) {
+  color:var(--ink); text-align:left; white-space:pre-wrap; line-break:strict;
+  font:500 var(--type-size)/var(--leading) "Yu Mincho","Hiragino Mincho ProN","Noto Serif JP",serif;
+  letter-spacing:.036em; text-shadow:0 1px 2px #ffffffe0;
+  padding:0; margin:0; overflow-wrap:anywhere; text-wrap:stable;
+}
+#dialogue-workspace .scene-utterance p {
+  display:block; overflow:hidden;
+  max-height:calc(var(--lines) * 1lh);
+}
+#dialogue-workspace #read-reply {
+  position:absolute; left:52px; bottom:0; width:auto; min-width:64px; display:flex; gap:4px;
+  align-items:center; padding:0 8px; border:0; min-height:44px;
+  font:500 14px/1.5 "Yu Gothic",sans-serif; color:var(--room-accent);
+}
+#dialogue-workspace #read-reply .ui-icon {width:17px;height:17px}
+#dialogue-workspace .caption-line:has(#read-reply):has(#speech-control:is([hidden],:disabled)) {padding-bottom:44px}
+/* Keep the reply start fixed. A nod should not draw a strip across the room. */
+#dialogue-workspace .caption-line:has(#current-utterance[data-brief]):not(:has(#living-offer:not([hidden]))) {
+  width:fit-content; max-width:var(--line-width);
+}
+#dialogue-workspace #current-utterance[data-brief] {flex:0 1 auto; width:auto}
+@media(max-width:860px) {
+  #dialogue-workspace .caption-line:has(#current-utterance[data-brief]) #speech-control {margin-block:-6px}
+}
+#dialogue-workspace .scene-utterance p > .caption-cut::after {content:"…" / ""}
+/* Reserve the same playback space while a stream is waiting for audio.
+   A clipped line never changes width when speech starts or stops. */
+@media(max-width:860px) {
+  #dialogue-workspace .caption-line:has(#current-utterance p):has(#living-offer[hidden]):has(#speech-control[hidden])::after {
+    content:""; flex:0 0 44px;
+  }
+  @media(max-height:520px) {
+    #dialogue-workspace #current-utterance:not(:has(#read-reply)):has([aria-hidden="true"] p) {padding-right:46px}
+  }
+}
+#dialogue-workspace #speech-control, #dialogue-workspace #living-offer-pause {
+  color:var(--room-accent); margin:0 0 0 -8px; border-radius:24px;
+  min-width:44px; min-height:44px; font-size:14px;
+}
+#dialogue-workspace #speech-control[data-action="stop"] {background:var(--room-paper)}
+#dialogue-workspace .caption-line:has(#speech-control[data-action="stop"]) #read-reply {left:112px}
+#dialogue-workspace #living-offer:not([hidden]) {
+  display:flex; flex-flow:column; align-items:flex-start; margin:0; padding:0;
+  width:100%; background:none; border-radius:0; gap:0;
+}
+#living-offer .initiative-mark { display:none }
+#dialogue-workspace #living-offer-use { background:none; min-height:44px; width:100% }
+/* The base quiet button is a flex row. A caption has block lines, not icon slots. */
+#dialogue-workspace :is(#living-offer-use,.living-caption):not([hidden]) {display:block}
+#dialogue-workspace #living-offer-pause {color:var(--ink); margin-left:-8px}
+#dialogue-workspace #living-offer-pause .ui-icon {width:16px; height:16px}
+@media(hover:hover) and (pointer:fine) {
+  #dialogue-workspace #living-offer-pause {opacity:.48}
+  #dialogue-workspace #living-offer:is(:hover,:focus-within) #living-offer-pause {opacity:1}
+}
+#dialogue-workspace .caption-line:has(#living-offer[data-retiring]) { transition:opacity .78s ease; opacity:0 }
+@media(prefers-reduced-motion:reduce) {
+  #dialogue-workspace .caption-line:has(#living-offer[data-retiring]) { transition:none }
+}
+/* Voice first. Focusing the text field, including via Tab, opens a stable
+   writing surface. Folding never clears a draft or makes Enter send it. */
+#dialogue-workspace .dialogue-dock .composer { padding:0; background:none; box-shadow:none }
+/* Hints are transient. They must not disappear behind the paper, or move it. */
+#dialogue-workspace .control-panel:has(#dialogue-form [data-room-hint]:is([data-pointed],:focus-visible,:active)) {z-index:4}
+#dialogue-workspace #dialogue-form { gap:6px; padding:5px; align-items:center; justify-content:center }
+#dialogue-workspace #dialogue-input { font:400 16px/24px "Noto Sans JP","Meiryo",sans-serif }
+#dialogue-workspace .composer-surface { border-radius:30px; background:var(--room-paper); box-shadow:0 5px 25px #142a361c }
+#dialogue-workspace .composer-surface:focus-within { outline:2px solid #426775 }
+#dialogue-workspace #keyboard-toggle {
+  display:grid; place-items:center; padding:0; border:0; height:44px; width:44px; flex:none;
+  color:var(--ink); border-radius:50%; background:transparent; order:4;
+}
+#dialogue-workspace :is(#vision-open,#keyboard-toggle) .ui-icon { width:21px; height:21px }
+#dialogue-workspace #dialogue-form[data-writing] #keyboard-toggle { background:#edf2f1 }
+#dialogue-workspace .composer-surface:has(form:not([data-writing])) {
+  pointer-events:none; box-shadow:none; background:none; outline:0;
+}
+#dialogue-workspace #dialogue-form:not([data-writing]) { gap:13px; padding:0 }
+#dialogue-form:not([data-writing]) #dialogue-input:not(:focus) {
+  position:absolute; width:1px; height:1px!important; min-height:0; padding:0; clip-path:inset(50%);
+}
+#dialogue-workspace #dialogue-form:not([data-writing]) #dialogue-submit[data-mode="send"] {display:none}
+#dialogue-workspace #dialogue-form:not([data-writing]) :is(#keyboard-toggle,#vision-open) {
+  background:#fcffffd4; color:var(--ink); box-shadow:0 2px 10px #24353110;
+}
+#dialogue-workspace #dialogue-submit[data-mode="send"],
+#dialogue-workspace #dialogue-form #voice-input-control[data-action="start"] {
+  background:#153f4f; color:white; border-radius:50%;
+}
+#dialogue-workspace #dialogue-form:not([data-writing]) #voice-input-control[data-action="start"] {
+  flex:0 0 62px; width:62px; height:62px; background:var(--room-accent);
+  box-shadow:inset 0 0 0 1px #fff6,0 0 0 2px #fff7,0 6px 18px #12314133;
+}
+#dialogue-workspace #dialogue-form:not([data-writing]) #voice-input-control svg { width:25px; height:25px }
+#dialogue-workspace #dialogue-form:not([data-writing]):has(textarea:not(:placeholder-shown)) #keyboard-toggle::before {
+  content:""; position:absolute; top:4px; right:4px; width:8px; height:8px; border-radius:50%; background:#a34b2d;
+}
+#dialogue-workspace #dialogue-form:has(:is([data-mode="cancel"],[data-action="stop"],[data-action="cancel"])) #keyboard-toggle { display:none }
+#dialogue-workspace :is(.dialogue-recovery,.playback-tools:has(button:not([hidden]))) {background:var(--room-paper); border-radius:16px}
+#dialogue-workspace:has(:is(#shared-reader,#shared-desk):not([hidden])) { --lines:3 }
+@media(min-width:861px) {
+  #dialogue-workspace[data-room-wide] {
+    --words-x:61vw; --words-y:55dvh; --lines:3; --type-size:clamp(18px,2.7dvh,24px)
+  }
+  #dialogue-workspace[data-room-wide] .dialogue-dock {width:38vw;max-width:38vw;margin:0 2vw var(--safe) auto}
+  #dialogue-workspace[data-room-wide] .character-viewport::before {
+    content:"";position:absolute;inset:0 41% 0 0;z-index:6;background:#f5f6f2;box-shadow:0 0 24px #27383417;
+  }
+}
+@media(max-width:860px) {
+  #dialogue-workspace {
+    --words-x:0px; --words-y:41dvh; --line-width:min(96vw,485px);
+    --type-size:clamp(18px,4.78vw,21px); --leading:1.66; --lines:3;
+  }
+  #dialogue-workspace .dialogue-dock {width:min(540px,calc(100vw - 24px));max-width:calc(100% - 20px)}
+  #dialogue-workspace .dialogue-dock .caption-line {
+    padding:9px min(9vw,40px) 9px max(5.5vw,env(safe-area-inset-left));
+    box-sizing:border-box; flex-direction:row;align-items:flex-start;gap:4px;
+    background:linear-gradient(90deg,#fffdf7f7 5%,#f9fcf7ec 65%,#f9fcf7c9 85%,transparent);
+  }
+  #dialogue-workspace .caption-line::before {display:none}
+  #dialogue-workspace .scene-utterance {min-width:0;flex:1}
+  #dialogue-workspace .caption-line:has(#read-reply):has(#speech-control:is([hidden],:disabled)) {padding-bottom:9px}
+  #dialogue-workspace #read-reply {position:static; margin:0 0 0 -8px; justify-content:flex-start}
+  #dialogue-workspace :is(#speech-control,#living-offer-pause) { flex:none; align-self:center; margin:0 }
+  #dialogue-workspace #living-offer:not([hidden]) {flex-direction:row; align-items:flex-start;gap:4px}
+  #dialogue-workspace :is(#living-offer-use,.living-caption) {min-width:0;flex:1}
+  #dialogue-workspace #speech-control[data-action=stop] {min-width:44px; width:44px; overflow:hidden;padding:0; justify-content:center}
+  #dialogue-workspace #speech-control[data-action=stop] {height:54px;flex-direction:column;gap:0;border-radius:12px;overflow:visible}
+  #dialogue-workspace #speech-control[data-action=stop]::before {content:"停止"; font-size:13px}
+  #dialogue-workspace :is(#speech-control,#living-offer-pause)::after { right:0; left:auto; transform:none }
+  #dialogue-workspace #keyboard-toggle::after { left:auto; right:0; transform:none }
+  #dialogue-workspace #dialogue-input { max-height:min(96px,14dvh) }
+  #dialogue-workspace[data-room-wide] { --words-y:28dvh; --lines:1 }
+  #dialogue-workspace #dialogue-form[data-writing] {gap:2px}
+}
+@media(max-height:720px) {
+  #dialogue-workspace:has(:is(#shared-reader,#shared-desk):not([hidden])) { --lines:2; --words-y:35dvh }
+  #dialogue-workspace[data-room-wide] { --lines:1; --words-y:23dvh }
+}
+@media(max-height:580px) {
+  #dialogue-workspace,#dialogue-workspace:has(:is(#shared-reader,#shared-desk):not([hidden])) {
+    --lines:2; --words-y:39dvh; --type-size:18px
+  }
+  #dialogue-workspace[data-room-wide] { --lines:1; --words-y:30dvh }
+}
+@media(max-height:450px) {
+  #dialogue-workspace:has(:is(#shared-reader,#shared-desk):not([hidden])),#dialogue-workspace[data-room-wide] {
+    --lines:1; --words-y:36dvh
+  }
+}
+@media(max-height:410px) {
+  #dialogue-workspace,#dialogue-workspace:has(:is(#shared-reader,#shared-desk):not([hidden])) {
+    --lines:1; --words-y:36dvh; --safe:6px
+  }
+}
+
+[data-room-hint]:active::after { visibility:visible; opacity:1 }
+#app .room-tools button:focus-visible {outline:3px solid #143d4d; outline-offset:1px}
+#dialogue-workspace .caption-line:has(#living-offer:not([hidden])) #speech-control[data-action="replay"] { display:none }
+#dialogue-workspace #living-offer-use[hidden] { display:none }
+#dialogue-workspace :is(#living-offer-use,.living-caption) {
+  max-height:calc(var(--lines) * 1lh); overflow:auto; pointer-events:auto;
+}
+#dialogue-workspace #living-offer-pause:focus-visible {outline:2px solid #143d4d}
+/* Root chooser, notebook and transcript are sized by their actual contents. */
+#app :is(#history-dialog,#settings-dialog) {
+  height:fit-content; min-height:0; width:clamp(350px,32vw,460px); max-width:calc(100vw - 32px);
+  margin:auto 0; inset:0 max(5vw,var(--edge)) 0 auto;
+  max-height:min(84dvh,calc(100dvh - 44px));
+  border-radius:10px; color:var(--room-ink); background:var(--room-paper);
+  box-shadow:0 16px 44px #18283920,0 1px 5px #18283914;
+}
+#app :is(#history-dialog,#settings-dialog)::backdrop {background:#2539440a}
+#app #settings-dialog:not([data-notebook]):not([data-settings-view="home"]) {width:clamp(430px,38vw,532px)}
+#app #settings-dialog .settings-layout {display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
+#app #settings-dialog .settings-body {padding:10px 24px 24px;overscroll-behavior:contain;min-height:0;flex:1 1 auto}
+#app #settings-dialog .settings-header {
+  position:static; padding:12px 14px 8px 24px;min-height:68px;border:0;display:flex;align-items:center;
+}
+#app #settings-dialog .settings-header h2 {font-size:17px}
+#app #settings-dialog[data-settings-view="home"] #settings-title {
+  position:static;clip-path:none;clip:auto;overflow:visible;width:auto;height:auto;flex:1;
+}
+#app #settings-dialog[data-settings-view="home"] .settings-body { display:none }
+#app #settings-dialog[data-settings-view="home"] .settings-tabs {
+  display:flex;flex-direction:column; gap:0;overflow:auto;min-height:0;flex:1 1 auto;
+  padding:0 22px 16px; margin:0;border:0;
+}
+#app #settings-dialog[data-settings-view="home"] .settings-tabs button {
+  display:grid;grid-template-columns:22px minmax(0,1fr) 12px;align-items:center;
+  justify-items:start;align-content:center;gap:12px;
+  font-size:15px;color:var(--room-ink);border-radius:0;
+  min-height:54px;padding:8px 0;text-align:left;border:0;background:none;
+}
+#app #settings-dialog[data-settings-view="home"] .settings-tabs button+button {border-top:1px solid var(--room-edge)}
+#app #settings-dialog[data-settings-view="home"] .settings-tabs button::after {
+  content:"";display:block;width:7px;height:7px;transform:rotate(45deg);
+  border:solid var(--room-muted);border-width:1.5px 1.5px 0 0;
+}
+#app #settings-dialog[data-settings-view="home"] .settings-tabs button:hover {color:var(--room-accent);background:var(--room-wash)}
+#app #settings-dialog .settings-tabs button small {display:none}
+#app #settings-dialog[data-settings-view="home"] .settings-tabs button > span {display:block}
+@media(min-width:701px) {
+  #app #settings-dialog:not([data-notebook],[data-settings-view="home"]) .settings-tabs {
+    grid-template-columns:repeat(4,1fr) minmax(82px,1.4fr) 1fr;
+    border:0; gap:2px; margin:0; padding:0 12px;
+  }
+  #app #settings-dialog:not([data-notebook],[data-settings-view="home"]) .settings-tabs button {
+    display:flex; min-height:44px; padding:0; align-items:center; justify-content:center;
+    font-size:14px; white-space:nowrap;
+  }
+  #app #settings-dialog:not([data-notebook],[data-settings-view="home"]) .settings-tabs .ui-icon {display:none}
+}
+#app #settings-dialog[data-settings-view="home"] #settings-tab-initiative small:not(:empty) {display:inline;margin-left:12px;font-size:13px;color:var(--room-muted)}
+#app #settings-dialog .settings-tabs .ui-icon {width:20px;height:20px;flex:none}
+#app #settings-dialog #settings-close {margin-left:auto}
+
+#app #settings-dialog[data-notebook] {width:min(430px,40vw)}
+#app #settings-dialog[data-notebook] .settings-header {position:absolute;inset:9px 10px auto auto;padding:0;min-height:0}
+#app #settings-dialog[data-notebook] :is(#settings-title,.settings-page-title) {
+  position:absolute; height:1px;width:1px;overflow:hidden;clip-path:inset(50%);
+}
+#app #settings-dialog[data-notebook] .settings-tabs {
+  display:flex;flex:none;gap:22px;padding:9px 58px 0 22px;margin:0;border:0;
+}
+#app #settings-dialog[data-notebook] .settings-tabs button {
+  display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0;
+  width:auto;font-size:16px;color:var(--room-muted);border:0;
+  background:none;border-radius:0;border-bottom:2px solid transparent;
+}
+#app #settings-dialog[data-notebook] .settings-tabs button[aria-selected=true] {
+  font-weight:600;color:var(--room-ink);border-bottom-color:var(--room-accent);
+}
+#app #settings-dialog[data-notebook] .settings-tabs button:not(#settings-tab-memory,#settings-tab-personalization),
+#app #settings-dialog[data-notebook] .settings-tabs svg,
+#app #settings-dialog[data-notebook] .settings-tabs button::after {display:none}
+#app #settings-dialog:is([data-notebook],[data-settings-view="home"]) #settings-back {display:none}
+#app #settings-dialog .settings-page-title {font-size:17px;margin-bottom:10px}
+#app #settings-dialog .settings-back {margin-right:auto}
+#app #history-dialog #dialogue-log {min-height:0;max-height:100%;overflow:auto}
+@media(max-width:860px) {
+  #app :is(#settings-dialog.settings-renewal,#history-dialog)[open] {
+    width:min(100%,520px);max-width:100%;margin-inline:auto;inset:auto 0 0;
+    max-height:min(76dvh,calc(100dvh - env(safe-area-inset-top)));
+    border-radius:14px 14px 0 0;padding-bottom:env(safe-area-inset-bottom);
+  }
+  #app #settings-dialog .settings-body {padding-inline:20px}
+  .app-shell:has(:is(#history-dialog,#settings-dialog)[open]) .dialogue-dock {visibility:hidden}
+}
+@media(max-height:520px) {
+  #app :is(#history-dialog,#settings-dialog)[open] {max-height:91dvh}
+}
+
+.panel-stops:not(:empty) { position:sticky; bottom:0; background:var(--room-paper); z-index:2; }
+.panel-stops button { margin:6px 12px; min-height:40px; }
+/* A modal owns the reading plane. Do not paint half a line behind the page. */
+.app-shell:has(:is(#history-dialog,#settings-dialog)[open]) :is(.caption-lane,.daylight-share) { visibility:hidden }
+/* Reading mode is a lens on the same log: preserve selection, scroll and
+   live stop actions without duplicating an assistant delivery. */
+#app #history-dialog[data-reading] {
+  background:var(--room-paper); color:var(--room-ink); border:0;
+  border-radius:3px; margin: auto 5vw auto auto; inset:0;
+  max-height:76dvh; width:min(40vw,610px);
+  padding:clamp(18px,2.5vw,40px);
+  box-shadow:0 10px 45px #3a2c221d;
+}
+#app #history-dialog[data-reading]::before {
+  content:""; position:absolute; top:0; left:30px; height:15px; width:11px;
+  background:#924d36; clip-path:polygon(0 0,100% 0,100% 100%,50% 74%,0 100%);
+}
+#app #history-dialog[data-reading] header { padding:0 0 14px; border:0; background:none }
+#app #history-dialog[data-reading] h2 { font-size:16px; color:inherit }
+#history-dialog[data-reading] :is(#conversation-reset,.dialogue-message span) { display:none }
+#app #history-dialog[data-reading] #dialogue-log { gap:0; padding:0 6px 0 0; scrollbar-color:#bcae99 transparent }
+#app #history-dialog[data-reading] .dialogue-message {
+  margin:0; align-self:stretch; max-width:none; width:100%; background:none;
+  padding:0; color:inherit; border-radius:0;
+}
+#app #history-dialog[data-reading] .dialogue-message p {
+  font:500 clamp(17px,1.4vw,20px)/1.92 "Yu Mincho","Hiragino Mincho ProN","Noto Serif JP",serif;
+  color:inherit; letter-spacing:.03em; margin:0; padding:0; line-break:strict; overflow-wrap:anywhere;
+}
+#app #history-dialog[data-reading] .is-user p {
+  color:#754533; font:400 15px/1.75 "Yu Gothic Medium",Meiryo,sans-serif; margin-bottom:18px; padding-bottom:16px;
+  border-bottom:1px solid #e5d6bf;
+}
+@media(max-width:860px) {
+  #app #history-dialog[data-reading][open] {
+    inset:auto 0 0; width:min(100%,540px); margin:auto; max-height:69dvh;
+    padding:22px 24px max(26px,env(safe-area-inset-bottom));
+  }
+}
+@media(max-height:580px) {
+  #app #history-dialog[data-reading][open] { max-height:94dvh; padding:10px 18px }
+}

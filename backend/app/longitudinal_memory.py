@@ -19,6 +19,21 @@ DISCOVERY_TEXT_CHARS = 240
 SHARED_DECISION_ATTRIBUTE = "shared_decision"
 
 
+def shared_decision_content(
+    topic: str, choice: str, reason: str | None, *, options: tuple[str, ...] = (),
+    conditions: tuple[str, ...] = (),
+) -> str:
+    # Keep the existing display/recall vocabulary for manual and automatic episodes.
+    fields = [f"一緒に決めたこと：{topic}", f"選んだもの：{choice}"]
+    if reason is not None:
+        fields.append(f"本人が確認した理由：{reason}")
+    if options:
+        fields.append(f"比較した候補：{'／'.join(options)}")
+    if conditions:
+        fields.append(f"本人が確認した条件：{'／'.join(conditions)}")
+    return "。 ".join(fields)
+
+
 class MemoryTimeline(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 

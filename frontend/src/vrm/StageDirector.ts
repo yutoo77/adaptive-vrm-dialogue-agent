@@ -165,7 +165,8 @@ export class StageDirector {
     this.delivery = this.intent === "serious" ? "subdued"
       : STAGE_DELIVERIES.find((candidate) => candidate === cue.delivery) ?? "steady";
     this.focus = STAGE_FOCUSES.find((candidate) => candidate === cue.focus) ?? "partner";
-    this.pending = this.active && this.speechIntervalId === null && this.frequency >= .15 && this.elapsed >= this.nextTurnCue
+    this.pending = this.active && !this.quietInput && this.speechIntervalId === null
+      && this.frequency >= .15 && this.elapsed >= this.nextTurnCue
       ? { at: this.elapsed, strength: .5 + .5 * bounded(intensity, 0, 1, .7) } : null;
     if (this.intent === "serious" && this.current && this.current.source !== "interval"
       && (!QUIET.has(this.current.motion) || semanticCue(this.current.source) && this.current.delivery !== "subdued")) {
@@ -183,7 +184,11 @@ export class StageDirector {
   public setQuietInput(state: QuietInput | null): void {
     if (this.quietInput === state) return;
     this.quietInput = state;
-    if (state && this.current?.source === "idle") this.release();
+    if (!state) return;
+    // Typing belongs to the user. Let silent embellishments yield without
+    // touching real speech intervals or the currently shared visual target.
+    this.pending = null;
+    if (this.current?.source === "idle" || this.current?.source === "turn") this.release();
   }
 
   public setSpeaking(active: boolean): void {

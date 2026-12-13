@@ -1,0 +1,291 @@
+/* The room is the home screen; UI appears where there is something to do. */
+:root {
+  --room-ink: #163a44;
+  --room-muted: #53666a;
+  --room-paper: #fffdf7;
+  --room-wash: #edf3ef;
+  --room-edge: #dedfd7;
+  --room-accent: #1b5360;
+  --room-accent-soft: #e8f0ef;
+  --room-focus: #42698d;
+  --room-danger: #9d3540;
+  --room-radius: 10px;
+  --room-shadow: 0 16px 44px -28px rgb(18 30 44 / 46%), 0 2px 7px rgb(18 30 44 / 10%);
+  --ink: var(--room-ink);
+  --muted: var(--room-muted);
+  --accent: var(--room-accent);
+  --accent-soft: var(--room-accent-soft);
+  --line: var(--room-edge);
+  --control-line: #adb5bd;
+  --surface-soft: var(--room-wash);
+}
+
+#app :is(button,input,select,summary,a,[tabindex]):focus-visible {
+  outline-color: var(--room-focus);
+}
+
+#app .app-header {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.room-tools {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 24px;
+  background: rgb(253 253 252 / 95%);
+  box-shadow: var(--room-shadow);
+  pointer-events: auto;
+}
+#room-history-tool { display: flex; }
+.room-tools :is(#settings-open,#history-open,#room-bookmark) {
+  position: relative;
+  inset: auto;
+  border: 0;
+  border-radius: 50%;
+  color: var(--room-ink);
+  background: none;
+  box-shadow: none;
+}
+.room-tools :is(#settings-open,#history-open,#room-bookmark):hover { background: var(--room-wash); }
+.room-connection-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: min(70vw, 340px);
+  margin-inline-end: auto;
+  padding: 5px 8px 5px 12px;
+  border-radius: 14px;
+  background: var(--room-paper);
+  color: var(--room-ink);
+  box-shadow: var(--room-shadow);
+  pointer-events: auto;
+}
+.room-connection-notice[hidden] { display: none; }
+.room-connection-notice p { margin: 0; font-size: .8125rem; line-height: 1.5; }
+.room-connection-notice button:not([hidden]) {
+  min-height: 40px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--room-accent);
+}
+.room-connection-notice button:hover { background: var(--room-wash); }
+.room-connection-link { font-size: .8125rem; font-weight: 650; padding-inline: 8px; }
+
+/* Tooltip text mirrors each button's live accessible name. Touch mode keeps
+   explicit active/stop labels and doesn't require a hover gesture. */
+[data-room-hint] { position: relative; }
+[data-room-hint]::after {
+  content: attr(aria-label);
+  position: absolute;
+  z-index: 12;
+  left: 50%;
+  bottom: calc(100% + 7px);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #222b33;
+  color: white;
+  font: 500 14px/1.55 system-ui,sans-serif;
+  text-align: center;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+[data-room-hint="below"]::after { left: auto; right: 0; top: calc(100% + 8px); bottom: auto; transform: none; }
+#vision-open[data-room-hint]::after { left: 0; transform: none; }
+:is(#voice-input-control,#speech-control,#dialogue-submit,#living-offer-pause)[data-room-hint]::after {
+  left: auto; right: 0; transform: none;
+}
+/* The live caption already explains ↻. Keep it readable above the focused control. */
+#voice-input-control[data-action="retry"][data-room-hint]::after { display: none; }
+[data-room-hint]:focus-visible::after { visibility: visible; opacity: 1; }
+@media (hover:hover) {
+  [data-room-hint]:hover:not(:disabled):is(:not(#dialogue-form *),[data-pointed])::after { visibility: visible; opacity: 1; }
+}
+
+#dialogue-workspace { --scene-column: min(580px, calc(100% - 2 * var(--rim-x))); }
+#dialogue-workspace .dialogue-section { justify-content: flex-end; }
+.dialogue-dock {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-self: center;
+  width: var(--scene-column);
+  max-width: var(--scene-column);
+  margin: 0 0 max(17px, env(safe-area-inset-bottom));
+  row-gap: 0;
+  color: var(--room-ink);
+  pointer-events: none;
+}
+#dialogue-workspace .dialogue-dock > :is(.caption-lane,.composer) {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+}
+.dialogue-dock .caption-lane { display: block; }
+.dialogue-dock .caption-lane:not(:has(.scene-utterance > div,.caption-wait,#speech-control:not([hidden]):not(:disabled))) {
+  display: none;
+}
+.dialogue-dock .caption-line {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 2px 4px 2px 16px;
+  border-radius: 18px;
+  background: rgb(253 253 252 / 94%);
+  box-shadow: 0 2px 12px rgb(18 30 44 / 10%);
+  color: var(--room-ink);
+}
+.dialogue-dock .caption-line:has(#speech-control:is([hidden],:disabled)):not(:has(#read-reply)) {
+  padding-inline-end: 16px;
+}
+.scene-utterance { flex: 0 1 auto; gap: 6px; }
+.scene-utterance p {
+  margin: 6px 0;
+  font: 400 1.0625rem/1.7 "Noto Sans JP","Hiragino Sans","Meiryo",sans-serif;
+  letter-spacing: .01em;
+  line-break: strict;
+}
+.caption-wait { display: inline-flex; align-items: center; color: var(--room-muted); min-height: 32px; }
+.dialogue-dock .composer {
+  padding: 4px 5px;
+  border-radius: 28px;
+  background: rgb(253 253 252 / 97%);
+  box-shadow: var(--room-shadow);
+  pointer-events: auto;
+}
+.dialogue-dock .composer:has(#dialogue-input:focus) { box-shadow: 0 0 0 1px #738496, var(--room-shadow); }
+.dialogue-dock .composer-surface { border: 0; border-radius: 16px; background: transparent; box-shadow: none; }
+.dialogue-dock #dialogue-form { padding: 2px; gap: 4px; }
+.dialogue-dock #dialogue-input { font-family: inherit; }
+.dialogue-dock #dialogue-input::placeholder { color: var(--room-muted); opacity: 1; }
+.dialogue-dock :is(#vision-open,#voice-input-control,#dialogue-submit) { border-radius: 22px; }
+.dialogue-dock #dialogue-submit[data-mode="cancel"], .dialogue-dock #voice-input-control:is([data-action="stop"],[data-action="cancel"]) {
+  background: var(--room-danger); color: white;
+}
+.dialogue-dock #voice-input-control:is([data-action="stop"],[data-action="cancel"]) { gap: 6px; }
+#speech-control,#read-reply {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  letter-spacing: 0;
+}
+/* Generation and playback can be active simultaneously. Distinguish the
+   two stop controls on touch as well as through their accessible names. */
+#dialogue-submit[data-mode="cancel"], #speech-control[data-action="stop"] {
+  display: inline-flex;
+  flex-basis: auto;
+  gap: 4px;
+  width: auto;
+  padding: 0 12px 0 8px;
+  font-size: .8125rem;
+  font-weight: 550;
+  white-space: nowrap;
+}
+#dialogue-submit[data-mode="cancel"]::before { content: "応答停止"; order: 1; }
+#speech-control[data-action="stop"]::before { content: "音声停止"; order: 1; }
+#speech-control[data-action="stop"] { color: var(--room-accent); background: var(--room-accent-soft); }
+#speech-control[data-action="stop"]:hover { color: var(--room-ink); background: #dce5ee; }
+#speech-control > svg { width: 20px; height: 20px; }
+#read-reply { text-decoration: none; font-size: .8125rem; font-weight: 600; }
+#read-reply:hover, #speech-control[data-action="replay"]:hover { background: var(--room-wash); }
+.dialogue-dock #living-offer:not([hidden]) {
+  flex-wrap: nowrap;
+  min-height: 42px;
+  gap: 2px;
+  margin: 3px 4px 4px;
+  padding: 0 3px 0 12px;
+  border-radius: 11px;
+  background: var(--room-wash);
+}
+.initiative-mark { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--room-accent); }
+.dialogue-dock #living-offer-use { padding: 6px 8px; color: var(--room-ink); font-size: .875rem; }
+.dialogue-dock #living-offer-pause { display: grid; place-items: center; padding: 0; width: 44px; height: 44px; }
+.dialogue-dock .composer :is(.voice-input-status,.speech-status) { margin: 2px 6px 3px auto; background: var(--room-wash); }
+.dialogue-dock .dialogue-recovery { padding: 2px 7px; }
+.dialogue-dock .dialogue-recovery .dialogue-error { margin-block: 3px; }
+
+#history-dialog {
+  color: var(--room-ink);
+  background: var(--room-paper);
+  border: 0;
+  box-shadow: var(--room-shadow);
+}
+#history-dialog header { min-height: 60px; }
+#history-dialog h2 { font-size: 1.125rem; letter-spacing: 0; }
+#history-dialog #conversation-reset {
+  gap: 6px; color: var(--room-accent); font-weight: 550; border-radius: 14px;
+}
+#history-dialog #conversation-reset svg { width: 17px; height: 17px; }
+#history-dialog #history-close { width: 44px; border-radius: 50%; }
+#history-dialog #dialogue-log {
+  padding: 18px 22px 24px;
+  gap: 20px;
+  font-family: system-ui,"Yu Gothic","Meiryo",sans-serif;
+}
+#history-dialog .dialogue-message.is-user {
+  align-self: end;
+  max-width: 92%;
+  padding: 9px 14px;
+  background: var(--room-accent-soft);
+  border: 0;
+  border-radius: 16px 16px 4px 16px;
+}
+#history-dialog .is-user > span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+#history-dialog .is-assistant > span { color: var(--room-muted); margin-bottom: 4px; }
+#history-dialog .dialogue-message > p { font-size: .9375rem; line-height: 1.75; }
+#history-dialog .history-empty { color: var(--room-muted); }
+.history-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: end; gap: 6px; }
+.history-actions :is([data-history-stop],[data-panel-stop]) {
+  display: none;
+  gap: 4px;
+  margin: 0 10px 10px 0;
+  min-height: 44px;
+  border-radius: 16px;
+  color: var(--room-danger);
+  background: var(--room-wash);
+}
+.history-actions :is([data-history-stop="speech"],[data-panel-stop="speech"]) { color: var(--room-accent); }
+.app-shell:has(#speech-control[data-action="stop"]:enabled:not([hidden])) :is([data-history-stop="speech"],[data-panel-stop="speech"]),
+.app-shell:has(#dialogue-submit[data-mode="cancel"]:enabled) :is([data-history-stop="reply"],[data-panel-stop="reply"]),
+.app-shell:has(#voice-input-control[data-action="stop"]:enabled) :is([data-history-stop="recording"],[data-panel-stop="recording"]),
+.app-shell:has(#voice-input-control[data-action="cancel"]:enabled) :is([data-history-stop="dictation"],[data-panel-stop="dictation"]) {
+  display: inline-flex;
+}
+@media (min-width: 801px) {
+  #history-dialog {
+    inset: var(--rim-y) auto var(--rim-y) var(--rim-x);
+    margin-block: auto;
+    height: fit-content;
+    width: clamp(337px, 33vw, 460px);
+  }
+}
+@media (max-width: 800px) {
+  #history-dialog { max-height: min(78dvh, 680px); }
+  #history-dialog #dialogue-log { padding: 16px 16px 20px; gap: 16px; }
+}
+
+@media (max-width: 760px) {
+  #dialogue-workspace { --scene-column: calc(100% - 20px); }
+  .room-tools { padding: 1px; }
+  .room-connection-notice { max-width: calc(100% - 148px); padding-inline: 7px; }
+  #app .app-header:has(#vision-room-camera-stop:not([hidden])) { flex-wrap: wrap-reverse; }
+  .app-header:has(#vision-room-camera-stop:not([hidden])) .room-connection-notice { max-width: 100%; }
+  .dialogue-dock { margin-bottom: max(9px, env(safe-area-inset-bottom)); row-gap: 0; }
+  .dialogue-dock .composer { padding: 3px 4px; }
+  .dialogue-dock .caption-line { padding-inline: 14px 4px; }
+  .scene-utterance p { font-size: .9375rem; line-height: 1.6; }
+  .scene-utterance > div:not([aria-hidden]) p { text-wrap: wrap; }
+}
+@media (max-width: 520px) and (min-height: 640px) {
+  .scene-utterance p { -webkit-line-clamp: 3; }
+}
+@media (max-height: 520px) {
+  .dialogue-dock { margin-bottom: max(5px, env(safe-area-inset-bottom)); }
+  .dialogue-dock .caption-line { padding-block: 2px; }
+}

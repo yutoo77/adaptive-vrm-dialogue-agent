@@ -81,7 +81,7 @@ it("labels only recognized background triggers and keeps selected performance se
     ],
   });
   expect(job?.automatic).toBe("explicit_correction");
-  expect(job?.presentation).toBe("返答：生成 2・表示 1 ／ 音声区間：開始 1・完了 0・中断 1 ／ 演技：選択 2・開始 1");
+  expect(job?.presentation).toBe("返答：生成 2・全文表示 1 ／ 音声区間：開始 1・完了 0・中断 1 ／ 演技：選択 2・開始 1");
   expect(parseReviewJob({ job_id: JOB, status: "ready", proposals: [], trigger: "anything" })?.automatic).toBeUndefined();
 });
 

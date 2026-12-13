@@ -28,6 +28,7 @@ from app.longitudinal_memory import (
 )
 from app.model_usage import ModelRun
 from app.persistent_memory import MemoryFacet, MemoryKind, MemoryRevisionError, PersistentMemory, PersistentMemoryStore
+from app.shared_decision_recall import is_local_visual_decision
 
 MemoryId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 CandidateOrigin = Literal["extractive", "semantic"]
@@ -242,7 +243,9 @@ def _check_current(store: PersistentMemoryStore, records: tuple[PersistentMemory
 
 
 def _safe_to_discover(row: PersistentMemory) -> bool:
-    return all(safe_user_text(value) for value in (row.content, row.timeline.topic, row.timeline.scope) if value)
+    return not is_local_visual_decision(row) and all(
+        safe_user_text(value) for value in (row.content, row.timeline.topic, row.timeline.scope) if value
+    )
 
 
 def _memory_error(status: int, code: str, error: ValueError) -> HTTPException:

@@ -1,4 +1,4 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type Page, type Route, type TestInfo } from "@playwright/test";
 import type { DialogueStreamEvent } from "../src/dialogue/types";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -48,7 +48,7 @@ async function sendMessage(page: Page, message: string, reply: string): Promise<
   await page.getByRole("textbox", { name: "メッセージ", exact: true }).fill(message);
   await page.getByRole("button", { name: "送信", exact: true }).click();
   await expect(page.locator("#dialogue-log .is-assistant:not(.is-streaming) p").last()).toHaveText(reply);
-  await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
 }
 
 async function screenshot(page: Page, info: TestInfo, file: string): Promise<void> {
@@ -57,7 +57,7 @@ async function screenshot(page: Page, info: TestInfo, file: string): Promise<voi
   }
 }
 
-async function holdReply(page: Page, delayFirstChunk = false): Promise<void> {
+async function holdReply(page: Page, delayFirstChunk = false, text = PARTIAL_REPLY): Promise<void> {
   await page.addInitScript(({ prompt, partial, error, failureEvent, firstChunkEvent, delayFirstChunk }) => {
     const fetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
@@ -95,9 +95,57 @@ async function holdReply(page: Page, delayFirstChunk = false): Promise<void> {
       });
       return Promise.resolve(new Response(stream, { headers: { "Content-Type": "application/x-ndjson" } }));
     };
-  }, { prompt: STREAM_PROMPT, partial: PARTIAL_REPLY, error: STREAM_ERROR, failureEvent: FAIL_STREAM_EVENT,
+  }, { prompt: STREAM_PROMPT, partial: text, error: STREAM_ERROR, failureEvent: FAIL_STREAM_EVENT,
     firstChunkEvent: FIRST_CHUNK_EVENT, delayFirstChunk });
 }
+
+test("390px: a clipped stream, full page, cancellation and an unsent draft share one keyboard", async ({ page }) => {
+  const text = "それから前に話していた坂道をゆっくり登ってその先の岬まで".repeat(8);
+  await page.setViewportSize(MOBILE);
+  await holdReply(page, false, text);
+  // The held stream exists only in Chromium, so its cancellation must also
+  // be acknowledged here. A real Core has no such request to cancel.
+  let cancelled = 0;
+  await page.route("**/api/dialogue/sessions/*/active", route => {
+    expect(route.request().method()).toBe("DELETE");
+    cancelled++;
+    return route.fulfill({ json: { session_id: route.request().url().split("/").at(-2), cancelled: true } });
+  });
+  await replyWith(page, ["うん。"]);
+  await page.goto("/");
+  const keyboard = page.locator("#keyboard-toggle");
+  const input = page.locator("#dialogue-input");
+  await keyboard.click();
+  await expect(input).toBeFocused();
+  await sendMessage(page, "聞こえる？", "うん。");
+  await expect(page.locator("#read-reply")).toHaveCount(0);
+  const brief = await page.locator("#current-utterance p").evaluate(p => ({
+    height: p.clientHeight, row: parseFloat(getComputedStyle(p).lineHeight),
+    width: p.closest(".caption-line")!.getBoundingClientRect().width,
+  }));
+  expect(brief.height).toBeLessThanOrEqual(Math.ceil(brief.row));
+  expect(brief.width).toBeLessThan(MOBILE.width * .6);
+  const top = (await page.locator("#current-utterance p").boundingBox())!.y;
+  await input.fill(STREAM_PROMPT);
+  await input.press("Enter");
+  await expect(page.locator("#current-utterance p")).toHaveText(text);
+  expect((await page.locator("#current-utterance p").boundingBox())!.y).toBe(top);
+  await page.setViewportSize({ width: 390, height: 480 });
+  const read = page.locator("#read-reply");
+  await expect(read).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("#dialogue-submit[data-mode=cancel]")).toBeInViewport({ ratio: 1 });
+  await read.click();
+  await expect(page.locator("#history-dialog[data-reading] .is-assistant p")).toHaveText(text);
+  await page.locator("[data-history-stop=reply]").click();
+  await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  expect(cancelled).toBe(1);
+  await input.fill("まだ考え中");
+  await input.press("Escape");
+  await expect(keyboard).toHaveAttribute("aria-expanded", "false");
+  await keyboard.press("Enter");
+  await expect(input).toHaveValue("まだ考え中");
+});
 
 test("waiting for a new reply does not relabel the previous reply as thinking", async ({ page }) => {
   await page.setViewportSize(DESKTOP);
@@ -111,7 +159,7 @@ test("waiting for a new reply does not relabel the previous reply as thinking", 
   const caption = page.locator("#current-utterance");
   await expect(caption).toHaveText("考え中…");
   await expect(caption.locator("p")).toHaveCount(0);
-  await expect(page.locator("#recent-dialogue")).toContainText(LAST_REPLY);
+  await expect(page.locator("#history-dialog")).toBeHidden();
   await expect(page.locator("#dialogue-log .is-assistant p")).toHaveText(LAST_REPLY);
 
   await page.evaluate(event => window.dispatchEvent(new Event(event)), FIRST_CHUNK_EVENT);
@@ -168,7 +216,7 @@ test("a completed reply stays visible while the saved-memory refresh is outstand
     await expect(log.locator(".is-streaming")).toHaveCount(0);
 
     releaseRefresh();
-    await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     await expect(log).toHaveAttribute("aria-busy", "false");
     await expect(caption.locator("p")).toHaveText(completedReply);
     await expect(caption.locator(".scene-speaker")).toHaveText("しずく");
@@ -181,7 +229,7 @@ test("a completed reply stays visible while the saved-memory refresh is outstand
   }
 });
 
-test("the current reply leads the scene while the preview keeps three previous lines", async ({ page }, info) => {
+test("past turns are available on demand without duplicating them next to the actor", async ({ page }, info) => {
   await page.setViewportSize(DESKTOP);
   await replyWith(page, ["窓のそばで話そう。", "夜風が少し涼しいね。", "今日は月がきれいだね。"]);
   await page.goto("/");
@@ -190,33 +238,114 @@ test("the current reply leads the scene while the preview keeps three previous l
   await sendMessage(page, "月が見える？", "今日は月がきれいだね。");
 
   await expect(page.locator("#current-utterance p")).toHaveText("今日は月がきれいだね。");
-  const preview = page.locator("#recent-dialogue");
-  await expect(preview).toBeVisible();
-  await expect(preview.locator(".recent-line")).toHaveCount(3);
-  for (const line of ["窓を開けようか", "夜風が少し涼しいね。", "月が見える？"]) {
-    await expect(preview).toContainText(line);
-  }
-  await expect(preview).not.toContainText("こんばんは");
-  await expect(preview).not.toContainText("今日は月がきれいだね。");
-  const userLine = preview.locator(".is-user").last();
-  const assistantLine = preview.locator(".is-assistant");
-  await expect(userLine).toHaveCSS("text-align", "right");
-  await expect(assistantLine).toHaveCSS("text-align", "left");
-  for (const line of [userLine, assistantLine]) {
-    await expect(line).toHaveCSS("font-size", "14px");
-    await expect(line).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await expect(line.locator("span")).toHaveClass("visually-hidden");
-  }
-  const userBounds = await userLine.boundingBox();
-  const assistantBounds = await assistantLine.boundingBox();
-  expect(userBounds!.x).toBeGreaterThan(assistantBounds!.x);
-  expect(userBounds!.x + userBounds!.width).toBeGreaterThan(assistantBounds!.x + assistantBounds!.width);
+  await expect(page.locator("#recent-dialogue")).toHaveCount(0);
   await expect(page.locator("#history-dialog")).toBeHidden();
+  await page.locator("#history-open").click();
+  await expect(page.locator("#dialogue-log .is-assistant p")).toHaveText(["窓のそばで話そう。", "夜風が少し涼しいね。", "今日は月がきれいだね。"]);
   await expect(page.locator("#dialogue-log .dialogue-message")).toHaveCount(6);
   await screenshot(page, info, "scene-desktop.png");
 });
 
-test("consecutive user lines keep the same alignment after cancelled replies", async ({ page }) => {
+test("history can stop a streaming reply; a stale stop cannot send a new draft", async ({ page }) => {
+  await page.setViewportSize(MOBILE);
+  await holdReply(page);
+  const cancellations: string[] = [];
+  let extraTurns = 0;
+  await page.route("**/api/dialogue/stream", route => { extraTurns++; return route.abort(); });
+  await page.route("**/api/dialogue/sessions/*/active", route => {
+    cancellations.push(route.request().method());
+    const sessionId = route.request().url().split("/").at(-2);
+    return route.fulfill({ json: { session_id: sessionId, cancelled: true } });
+  });
+  await page.goto("/");
+  const input = page.locator("#dialogue-input");
+  await input.fill(STREAM_PROMPT);
+  await page.locator("#dialogue-submit").click();
+  await expect(page.locator("#current-utterance p")).toHaveText(PARTIAL_REPLY);
+  await page.locator("#history-open").click();
+  const log = page.locator("#dialogue-log");
+  const cancel = page.locator("[data-history-stop=reply]");
+  await expect(log.locator(".is-streaming")).toHaveAttribute("aria-hidden", "true");
+  await expect(cancel).toBeVisible();
+  await expect(page.locator("#history-dialog")).toBeInViewport();
+  await cancel.click();
+  await expect(cancel).toBeHidden();
+  await expect(log).toBeFocused();
+  await expect(log.locator(".is-assistant")).toHaveCount(0);
+  await expect(log.locator(".is-user p")).toHaveText(STREAM_PROMPT);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#history-open")).toBeFocused();
+  await input.fill("この下書きはまだ送らない");
+  await page.locator("#history-open").click();
+  await cancel.dispatchEvent("click"); // Delayed activation after cancel became send.
+  await page.locator("#history-close").click();
+  await expect(input).toHaveValue("この下書きはまだ送らない");
+  expect(cancellations).toEqual(["DELETE"]);
+  expect(extraTurns).toBe(0); // The held turn was supplied by the browser-only stream fixture.
+});
+
+test("history preserves stop, replay and exactly one presentation per delivered event", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.addInitScript(() => {
+    localStorage.setItem("adaptive.everyday-settings.v1", JSON.stringify({ "#auto-learn-behavior": true }));
+  });
+  await page.route("**/api/speech/health", route => route.fulfill({ json: {
+    status: "ready", provider: "voicevox", speaker_id: 14, engine_version: null,
+    speaker_name: null, style_name: null, credit: null, message: "音声エンジンに接続しました。",
+  } }));
+  // A silent PCM fixture gives native playback enough time to exercise stop.
+  const wav = Buffer.alloc(44 + 16_000 * 15);
+  wav.write("RIFF"); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8_000, 24); wav.writeUInt32LE(16_000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(wav.length - 44, 40);
+  await page.route("**/api/speech", route => route.fulfill({ contentType: "audio/wav", body: wav }));
+  const reports: string[] = [];
+  page.on("response", response => {
+    if (!response.url().includes("/experience-reflection/") || !response.url().endsWith("/presentation")) return;
+    const { displayed, speech } = response.request().postDataJSON();
+    if (displayed || speech) reports.push((displayed ? "shown" : speech) + ":" + response.status());
+  });
+  let pending: Route | undefined;
+  await page.route("**/api/dialogue/stream", route => { pending = route; }, { times: 1 });
+  await page.goto("/");
+  const input = page.locator("#dialogue-input");
+  const open = page.locator("#history-open");
+  const sound = page.locator("#speech-status");
+  const stop = page.locator("[data-history-stop=speech]");
+  await input.fill("こんにちは。");
+  await page.locator("#dialogue-submit").click();
+  await expect.poll(() => Boolean(pending)).toBe(true);
+  await open.click();
+  await expect(page.locator("[data-history-stop=reply]")).toBeVisible();
+  await pending!.continue(); // Let the real Mock turn complete with history in front.
+  await expect(sound).toHaveAttribute("data-speech-state", "playing");
+  await expect(page.locator("[data-history-stop=reply]")).toBeHidden();
+  await expect(page.locator("#dialogue-log .is-assistant p")).toContainText("今日はどんなことを話そうか");
+  await stop.click();
+  await expect(sound).toHaveAttribute("data-speech-state", "stopped");
+  await expect(stop).toBeHidden();
+  await expect(page.locator("#dialogue-log")).toBeFocused();
+  const expected = ["shown:204", "started:204", "stopped:204"];
+  await expect.poll(() => [...reports].sort()).toEqual(expected);
+  await stop.dispatchEvent("click"); // Stop is no longer valid; it must never start a replay.
+  await page.keyboard.press("Escape");
+  await expect(open).toBeFocused();
+  await expect(sound).toHaveAttribute("data-speech-state", "stopped");
+  await input.fill("次の話はまだ下書き");
+  await page.locator("#speech-control[data-action=replay]").click();
+  await expect(sound).toHaveAttribute("data-speech-state", "playing");
+  await open.click();
+  await stop.click();
+  await expect(sound).toHaveAttribute("data-speech-state", "stopped");
+  await page.locator("#history-close").click();
+  await expect(input).toHaveValue("次の話はまだ下書き");
+  await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(1);
+  expect([...reports].sort()).toEqual(expected);
+});
+
+test("cancelled turns leave only their user lines in the transcript", async ({ page }) => {
   await page.setViewportSize(DESKTOP);
   await holdReply(page, true);
   await replyWith(page, [LAST_REPLY]);
@@ -231,15 +360,12 @@ test("consecutive user lines keep the same alignment after cancelled replies", a
     await page.getByRole("button", { name: "送信", exact: true }).click();
     await expect(page.locator("#current-utterance")).toHaveText("考え中…");
     await page.getByRole("button", { name: "応答を停止", exact: true }).click();
-    await expect(page.getByRole("button", { name: "送信", exact: true })).toBeEnabled();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
   }
   await expect(page.locator("#current-utterance p")).toHaveText(LAST_REPLY);
-  const recent = page.locator("#recent-dialogue");
-  await expect(recent.locator(".is-user")).toHaveCount(3);
-  await expect(recent.locator(".is-assistant")).toHaveCount(0);
-  for (const line of await recent.locator(".is-user").all()) {
-    await expect(line).toHaveCSS("text-align", "right");
-  }
+  await page.locator("#history-open").click();
+  await expect(page.locator("#dialogue-log .is-user")).toHaveCount(3);
+  await expect(page.locator("#dialogue-log .is-assistant")).toHaveCount(1);
 });
 
 test("long replies stay in bounds and the transcript is reachable on desktop and mobile", async ({ page }, info) => {
@@ -272,6 +398,14 @@ test("long replies stay in bounds and the transcript is reachable on desktop and
     const trigger = size === "desktop" ? readReply : opener;
     await trigger.click();
     await expect(dialog).toBeVisible();
+    if (size === "mobile") await expect(page.locator(".dialogue-dock")).toBeHidden();
+    if (size === "desktop") await expect(dialog.locator("#dialogue-log")).toBeFocused();
+    const historyRect = (await dialog.boundingBox())!;
+    if (size === "desktop") {
+      expect(historyRect.x).toBeGreaterThan(viewport.width / 2);
+      expect(historyRect.y + historyRect.height).toBeLessThan(formBox!.y);
+    }
+    else expect(historyRect.y).toBeGreaterThan(viewport.height * .18);
     const fullReply = dialog.locator("#dialogue-log .is-assistant p");
     await expect(fullReply).toBeVisible();
     await expect(fullReply).toHaveText(LONG_REPLY);
@@ -285,6 +419,7 @@ test("long replies stay in bounds and the transcript is reachable on desktop and
     else await dialog.locator("#history-close").click();
     await expect(dialog).toBeHidden();
     await expect(trigger).toBeFocused();
+    await expect(caption).toBeVisible();
   }
 });
 
@@ -304,7 +439,6 @@ for (const outcome of ["stop", "error"] as const) {
 
     const caption = page.locator("#current-utterance p");
     const log = page.locator("#dialogue-log");
-    const preview = page.locator("#recent-dialogue");
     const input = page.getByRole("textbox", { name: "メッセージ", exact: true });
     const send = page.getByRole("button", { name: "送信", exact: true });
     const stop = page.getByRole("button", { name: "応答を停止", exact: true });
@@ -316,7 +450,7 @@ for (const outcome of ["stop", "error"] as const) {
     await expect(caption).toHaveText(PARTIAL_REPLY);
     await expect(log.locator(".is-assistant.is-streaming")).toHaveAttribute("aria-hidden", "true");
     await expect(log.locator(".is-assistant:not(.is-streaming) p")).toHaveText(LAST_REPLY);
-    await expect(preview).not.toContainText(PARTIAL_REPLY);
+    await expect(log.locator(".is-assistant:not(.is-streaming)")).not.toContainText(PARTIAL_REPLY);
 
     if (outcome === "stop") {
       await screenshot(page, info, "scene-streaming.png");
@@ -329,7 +463,7 @@ for (const outcome of ["stop", "error"] as const) {
       await expect(error).toContainText(STREAM_ERROR);
     }
 
-    await expect(send).toBeEnabled();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     await expect(input).toBeEnabled();
     await expect(caption).toHaveText(LAST_REPLY);
     await expect(log.locator(".is-assistant.is-streaming")).toHaveCount(0);

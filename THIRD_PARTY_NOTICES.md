@@ -20,13 +20,13 @@ No `node_modules`, Python virtual environment, VOICEVOX Engine, generated voice,
 | python-multipart | 0.0.32 | Apache-2.0 | [Kludex/python-multipart](https://github.com/Kludex/python-multipart) |
 | Uvicorn | 0.52.1 | BSD-3-Clause | [encode/uvicorn](https://github.com/encode/uvicorn) |
 
-Development tools and transitive packages remain subject to the licenses declared by their respective distributions. Versions are fixed in `frontend/package-lock.json` and the Backend requirements files.
+Development tools and transitive packages remain subject to the licenses declared by their respective distributions. The frontend dependency tree is locked in `frontend/package-lock.json`. Backend requirements pin the listed packages, not the complete transitive tree.
 
 Hand Landmarker and Face Landmarker `.task` weights are supplied separately ([hand model card](https://huggingface.co/litert-community/MediaPipe-HandLandmarker-Full#license-and-citation), [official Face Landmarker documentation](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker?tab=Web)). Optional [Qwen3.5 models](https://ollama.com/library/qwen3.5) are downloaded and run by local Ollama. Model weights, raw evaluation artifacts and generated audio are not distributed here.
 
 ## Original interface artwork
 
-The dialogue scene uses an original moonlit-room illustration made with OpenAI's built-in image generation tool. `frontend/src/assets/moonlit-room.webp` contains the room artwork. The streaming references informed the layout. Their images and character assets are excluded from the project. The experience stage uses CSS and Three.js primitives.
+The dialogue scene uses an original daylight room illustration made with OpenAI's built-in image generation tool: `frontend/src/assets/day-room.jpg`. Its near desk edge and background are composited around a live VRM, not a picture of a character. The artwork is original to this project. No reference-product images or character models are bundled.
 
 ## VOICEVOX and 冥鳴ひまり
 
@@ -40,7 +40,7 @@ The voice settings panel can select other locally installed speaking voices and 
 
 ## VRM model and screenshots
 
-The `AvatarSample_A` VRM used for local verification is not bundled. The dialogue and approval screenshots show that sample model; the lantern diagram was generated for the synthetic test. The official conditions permit using images and videos of the sample model and do not require attribution; attribution is included voluntarily:
+The `AvatarSample_A` VRM used for local verification is not bundled. The application screenshots show the sample model with synthetic dialogue and example data. The official conditions permit using images and videos of the sample model and do not require attribution; attribution is included voluntarily:
 
 > AvatarSample_A © pixiv Inc. / pixiv VRoid Project
 

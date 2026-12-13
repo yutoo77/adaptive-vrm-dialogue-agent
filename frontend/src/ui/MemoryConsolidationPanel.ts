@@ -1,4 +1,7 @@
+import { localTime, type Entry } from "./memoryDates";
 import type { MemoryFacet, MemoryKind } from "../dialogue/types";
+import { MemoryDatePaper } from "./MemoryDatePaper";
+import "./memoryTools.css";
 
 const HORIZONS = ["stable", "ongoing", "episode", "temporary"] as const;
 type Horizon = (typeof HORIZONS)[number];
@@ -29,6 +32,7 @@ interface PanelMemory {
   readonly kind?: MemoryKind;
   readonly facet?: MemoryFacet;
   readonly timeline?: Timeline;
+  readonly automatic_evidence?: Exclude<Entry["automatic_evidence"], undefined>;
   readonly lineage?: readonly SourceRef[];
 }
 
@@ -43,77 +47,51 @@ interface Proposal {
 }
 
 const PANEL_MARKUP = `
-  <details class="conversation-tool-panel">
-    <summary><span>日付・関連する記憶を整理</span></summary>
+  <details class="inner-tool-panel" id="memory-dates" data-heading="日付と条件">
+    <summary>日付や条件を編集</summary>
+  </details>
+  <details class="inner-tool-panel" id="combine-page">
+    <summary>記憶をまとめる</summary>
     <div class="persistent-memory-content">
-      <details>
-        <summary>記憶の日時・話題・適用条件</summary>
-        <form data-timeline-form class="persistent-memory-form" style="grid-template-columns: minmax(0, 1fr);">
-          <label class="microphone-select-row">記憶を選ぶ <select data-timeline-record aria-label="記憶を選ぶ"></select></label>
-          <label>内容<textarea data-timeline-content rows="2" maxlength="500" required></textarea></label>
-          <label class="microphone-select-row">時間の扱い
-            <select data-timeline-horizon aria-label="時間の扱い">
-              <option value="stable">継続する好み・事実</option>
-              <option value="ongoing">進行中の話題・目標</option>
-              <option value="episode">特定の出来事</option>
-              <option value="temporary">一時的な状況</option>
-            </select>
-          </label>
-          <label class="microphone-select-row">出来事の日時 <input type="datetime-local" data-timeline-occurred /></label>
-          <label class="microphone-select-row">使う期限 <input type="datetime-local" data-timeline-expires /></label>
-          <label class="microphone-select-row">話題 <input type="text" maxlength="64" data-timeline-topic /></label>
-          <label class="microphone-select-row">適用条件 <input type="text" maxlength="120" data-timeline-scope /></label>
-          <details data-timeline-period>
-            <summary>状態が変わった場合</summary>
-            <p class="persistent-memory-note">変化前の記憶に終了日時を入れ、変化後の状態は別に登録します。誤記は元の記憶を訂正してください。</p>
-            <label class="microphone-select-row">変わった項目（例：配色） <input type="text" maxlength="64" data-timeline-attribute /></label>
-            <label class="microphone-select-row">状態の開始 <input type="datetime-local" data-timeline-valid-from /></label>
-            <label class="microphone-select-row">状態の終了 <input type="datetime-local" data-timeline-valid-until /></label>
-          </details>
-          <button type="submit" data-timeline-save>記憶を保存</button>
-        </form>
-      </details>
-      <section aria-label="関連する記憶の統合">
+      <fieldset class="applied-dialogue-options">
+        <legend data-select-label>記憶を選ぶ（2〜5件）</legend>
+        <div data-consolidation-sources></div>
+      </fieldset>
+      <div data-consolidation-tools hidden>
         <label class="voice-auto-stop-row">
-          <input type="checkbox" data-consolidation-suggest />同じ話題を日付をまたいで探す（端末内）
+          <input type="checkbox" data-consolidation-suggest />別の日の同じ話題を探す（端末内）
         </label>
         <div class="persistent-memory-item-actions" data-consolidation-groups hidden></div>
         <details>
-          <summary>言い換え・変化を含めて探す</summary>
+          <summary>OpenAIで言い換えや変化を探す</summary>
           <p class="persistent-memory-note">
-            選んだ保存済みの記憶（最大12件、各本文の先頭240字）と日時・種類・話題・条件を OpenAI に送ります。
-            会話履歴は送りません。従量課金です。
+            選んだ記憶（最大12件、各240字まで）と日時・種類・話題・条件をOpenAIに送ります。
+            会話履歴は含みません。従量課金です。
           </p>
-          <div data-discovery-pool style="max-height: 14rem; overflow-y: auto;"></div>
-          <div class="persistent-memory-item-actions">
-            <button type="button" data-discovery-search>選んだ記憶を送って探す</button>
-          </div>
+          <div data-discovery-pool></div>
+          <button type="button" data-discovery-search>選んだ記憶を送って探す</button>
           <div data-discovery-results hidden></div>
         </details>
-        <fieldset class="applied-dialogue-options">
-          <legend>統合元（2〜5件）</legend>
-          <div data-consolidation-sources style="max-height: 14rem; overflow-y: auto;"></div>
-        </fieldset>
-        <label class="voice-auto-stop-row">
-          <input type="checkbox" data-consolidation-remote />
-          選んだ記憶の本文・日時・条件を OpenAI に送ってまとめる（従量課金）。会話履歴は送りません。
-        </label>
-        <div class="persistent-memory-item-actions">
-          <button type="button" data-consolidation-propose>統合の下書きを作る</button>
+        <div data-consolidation-action hidden>
+          <label class="voice-auto-stop-row">
+            <input type="checkbox" data-consolidation-remote aria-describedby="consolidation-scope" />今回の下書きをOpenAIで作る
+          </label>
+          <p class="persistent-memory-note" id="consolidation-scope">オンのとき、選んだ記憶の本文・日時・条件を送ります。会話履歴は含みません。従量課金です。</p>
+          <button type="button" class="paper-primary" data-consolidation-propose>統合の下書きを作る</button>
         </div>
-        <form class="persistent-memory-form" style="grid-template-columns: minmax(0, 1fr);" data-consolidation-review hidden>
-          <label>統合する内容<textarea rows="4" maxlength="500" required data-consolidation-draft></textarea></label>
-          <details>
-            <summary>元の記憶と根拠</summary>
-            <ol data-consolidation-evidence></ol>
-          </details>
-          <p class="persistent-memory-note">元の記憶は残ります。元を訂正・停止・削除すると、この統合記憶も無効になります。</p>
-          <div class="persistent-memory-item-actions">
-            <button type="submit" data-consolidation-approve>確認して保存</button>
-            <button type="button" data-consolidation-dismiss>破棄</button>
-          </div>
-        </form>
-      </section>
+      </div>
+      <form class="persistent-memory-form" data-consolidation-review hidden>
+        <label>統合する内容<textarea rows="4" maxlength="500" required data-consolidation-draft></textarea></label>
+        <details>
+          <summary>元の記憶と根拠</summary>
+          <ol data-consolidation-evidence></ol>
+        </details>
+        <p class="persistent-memory-note">元の記憶は残ります。元の記憶を訂正・停止・削除すると、まとめた記憶も無効になります。</p>
+        <div class="persistent-memory-item-actions">
+          <button type="button" data-consolidation-dismiss>破棄</button>
+          <button type="submit" class="paper-primary" data-consolidation-approve>確認して保存</button>
+        </div>
+      </form>
       <p role="status" class="persistent-memory-note" data-consolidation-status></p>
     </div>
   </details>
@@ -123,7 +101,7 @@ export class MemoryConsolidationPanel {
   private readonly lifecycle = new AbortController();
   private items: readonly PanelMemory[] = [];
   private selected = new Set<string>();
-  private editing: PanelMemory | null = null;
+  private readonly dates: MemoryDatePaper;
   private proposal: Proposal | null = null;
   private working = false;
   private busy = false;
@@ -132,6 +110,7 @@ export class MemoryConsolidationPanel {
   private discoveryExcluded = new Set<string>();
   private discoveryButtons: HTMLButtonElement[] = [];
   private discoverySourceStamp = "";
+  private draftSourceStamp = "";
 
   public constructor(
     private readonly host: HTMLElement,
@@ -139,14 +118,14 @@ export class MemoryConsolidationPanel {
   ) {
     this.host.innerHTML = PANEL_MARKUP;
     const signal = this.lifecycle.signal;
-    this.el<HTMLSelectElement>("[data-timeline-record]").addEventListener("change", () => {
-      const id = this.el<HTMLSelectElement>("[data-timeline-record]").value;
-      this.loadEditor(this.items.find((row) => row.id === id) ?? null);
-    }, { signal });
-    this.el<HTMLFormElement>("[data-timeline-form]").addEventListener("submit", (event) => {
-      event.preventDefault();
-      void this.saveTimeline();
-    }, { signal });
+    this.dates = new MemoryDatePaper(this.el("#memory-dates"), async (body, row) => {
+      const path = row ? "/api/memories/" + encodeURIComponent(row.id) : "/api/memories";
+      const result = await this.request(path, body, row ? "PATCH" : "POST");
+      if (!isRecord(result) || !isRecord(result["item"]) || typeof result["item"]["id"] !== "string"
+        || typeof result["item"]["content"] !== "string" || !Number.isInteger(result["item"]["revision"])
+        || row && row.id !== result["item"]["id"]) throw new Error("Invalid response");
+      return {item: result["item"] as unknown as PanelMemory, created: result["created"] === true};
+    }, onSaved, signal);
     this.el<HTMLButtonElement>("[data-consolidation-propose]").addEventListener(
       "click", () => void this.propose(), { signal },
     );
@@ -174,25 +153,19 @@ export class MemoryConsolidationPanel {
     if (this.proposal?.sources.some((source) => usable.get(source.id)?.revision !== source.revision)) {
       this.clearProposal("元の記憶が変更されたため、下書きを破棄しました。");
     }
-    const records = this.el<HTMLSelectElement>("[data-timeline-record]");
-    const editable = items.filter((row) => !row.lineage?.length && row.revision !== undefined);
-    records.replaceChildren(new Option("新しい記憶", ""), ...editable.map(
-      (row) => new Option(short(row.content, 60), row.id),
-    ));
-    const current = this.editing && editable.find((row) => row.id === this.editing?.id);
-    if (this.editing && (!current || current.revision !== this.editing.revision)) {
-      this.loadEditor(current || null);
-      this.status("記憶の情報が更新されたため、最新の内容を表示しました。");
-    } else {
-      records.value = this.editing?.id ?? "";
-    }
+    this.dates.update(items);
+    const summary = this.el<HTMLElement>("#combine-page > summary");
+    summary.setAttribute("aria-disabled", String(eligible.length < 2));
+    summary.dataset["need"] = eligible.length < 2 ? "対象が2件必要" : "";
 
     const sourceList = this.el<HTMLElement>("[data-consolidation-sources]");
+    this.el<HTMLElement>("[data-select-label]").hidden = eligible.length < 2;
+    this.el<HTMLElement>("[data-consolidation-tools]").hidden = eligible.length < 2;
     sourceList.replaceChildren();
     if (eligible.length < 2) {
       const note = document.createElement("p");
       note.className = "persistent-memory-note";
-      note.textContent = "統合できる記憶を2件以上保存してください。";
+      note.textContent = eligible.length ? "もう1件あると、まとめられます。" : "まとめるには記憶が2件以上必要です。";
       sourceList.append(note);
     }
     for (const row of eligible) {
@@ -211,7 +184,10 @@ export class MemoryConsolidationPanel {
       const text = document.createElement("span");
       text.style.overflowWrap = "anywhere";
       text.style.minWidth = "0";
-      text.textContent = [row.timeline?.topic, kindLabel(row), short(row.content, 76)].filter(Boolean).join("・");
+      text.textContent = short(row.content, 76);
+      const meta = document.createElement("small");
+      meta.textContent = [row.timeline?.topic, kindLabel(row)].filter(Boolean).join("・");
+      text.append(meta);
       label.append(check, text);
       sourceList.append(label);
     }
@@ -228,69 +204,6 @@ export class MemoryConsolidationPanel {
   public dispose(): void {
     this.lifecycle.abort();
     this.host.replaceChildren();
-  }
-
-  private loadEditor(row: PanelMemory | null): void {
-    this.editing = row;
-    this.el<HTMLSelectElement>("[data-timeline-record]").value = row?.id ?? "";
-    this.el<HTMLTextAreaElement>("[data-timeline-content]").value = row?.content ?? "";
-    this.el<HTMLSelectElement>("[data-timeline-horizon]").value = row?.timeline?.horizon
-      ?? (row?.kind === "episodic" ? "episode" : row?.facet === "project" || row?.facet === "goal" ? "ongoing" : "stable");
-    this.el<HTMLInputElement>("[data-timeline-occurred]").value = toDateTimeInput(row?.timeline?.occurred_at);
-    this.el<HTMLInputElement>("[data-timeline-expires]").value = toDateTimeInput(row?.timeline?.expires_at);
-    this.el<HTMLInputElement>("[data-timeline-topic]").value = row?.timeline?.topic ?? "";
-    this.el<HTMLInputElement>("[data-timeline-scope]").value = row?.timeline?.scope ?? "";
-    this.el<HTMLInputElement>("[data-timeline-attribute]").value = row?.timeline?.attribute ?? "";
-    this.el<HTMLInputElement>("[data-timeline-valid-from]").value = toDateTimeInput(row?.timeline?.valid_from);
-    this.el<HTMLInputElement>("[data-timeline-valid-until]").value = toDateTimeInput(row?.timeline?.valid_until);
-    this.el<HTMLDetailsElement>("[data-timeline-period]").open = Boolean(
-      row?.timeline?.attribute || row?.timeline?.valid_from || row?.timeline?.valid_until,
-    );
-  }
-
-  private async saveTimeline(): Promise<void> {
-    if (!this.begin()) return;
-    try {
-      const content = this.el<HTMLTextAreaElement>("[data-timeline-content]").value.trim();
-      const horizon = this.el<HTMLSelectElement>("[data-timeline-horizon]").value as Horizon;
-      const occurred_at = fromDateTimeInput(this.el<HTMLInputElement>("[data-timeline-occurred]").value);
-      const expires_at = fromDateTimeInput(this.el<HTMLInputElement>("[data-timeline-expires]").value);
-      const topic = this.el<HTMLInputElement>("[data-timeline-topic]").value.trim() || null;
-      const attribute = this.el<HTMLInputElement>("[data-timeline-attribute]").value.trim() || null;
-      const valid_from = fromDateTimeInput(this.el<HTMLInputElement>("[data-timeline-valid-from]").value);
-      const valid_until = fromDateTimeInput(this.el<HTMLInputElement>("[data-timeline-valid-until]").value);
-      if (!content || (horizon === "temporary" && !expires_at)) {
-        this.status("内容を入力してください。一時的な記憶には使う期限も必要です。");
-        return;
-      }
-      if ((attribute && !topic) || ((valid_from || valid_until) && horizon !== "stable" && horizon !== "ongoing")) {
-        this.status("項目を登録する場合は話題も入力してください。状態の期間は、好み・事実または進行中の記憶に設定できます。");
-        return;
-      }
-      if (valid_from && valid_until && Date.parse(valid_from) >= Date.parse(valid_until)) {
-        this.status("状態の終了は開始より後に設定してください。");
-        return;
-      }
-      const timeline = {
-        horizon, occurred_at, expires_at, topic, attribute, valid_from, valid_until,
-        scope: this.el<HTMLInputElement>("[data-timeline-scope]").value.trim() || null,
-      };
-      const existing = this.editing;
-      const body = existing
-        ? { content, timeline, expected_revision: existing.revision }
-        : { content, timeline, kind: horizon === "episode" ? "episodic" : "semantic",
-            facet: horizon === "ongoing" ? "project" : horizon === "episode" ? "detail" : "general" };
-      const path = existing ? `/api/memories/${encodeURIComponent(existing.id)}` : "/api/memories";
-      const payload = await this.request(path, body, existing ? "PATCH" : "POST");
-      if (!isRecord(payload) || !isRecord(payload["item"])) throw new Error("Invalid response");
-      this.loadEditor(null);
-      this.status(!existing && payload["created"] === false ? "同じ内容の記憶があります。" : "記憶を保存しました。");
-      this.onSaved();
-    } catch (error) {
-      this.handleError(error, "保存できませんでした。日時や接続状態を確認してください。");
-    } finally {
-      this.finish();
-    }
   }
 
   private async refreshGroups(): Promise<void> {
@@ -358,12 +271,16 @@ export class MemoryConsolidationPanel {
       const text = document.createElement("span");
       text.style.overflowWrap = "anywhere";
       const metadata = [
-        row.timeline?.topic, row.timeline?.scope, kindLabel(row), row.facet,
+        row.timeline?.topic, row.timeline?.scope, kindLabel(row),
+        row.facet && ({ general: "事実", preference: "好み", goal: "目標", project: "取り組み", detail: "出来事" })[row.facet],
         row.created_at ? `登録 ${row.created_at.slice(0, 10)}` : null,
         row.timeline?.occurred_at ? `出来事 ${row.timeline.occurred_at.slice(0, 10)}` : null,
         row.timeline?.expires_at ? `期限 ${row.timeline.expires_at.slice(0, 10)}` : null,
-      ].filter(Boolean).join("・");
-      text.textContent = `${[...row.content].slice(0, 240).join("")}（${metadata}）`;
+      ].filter(Boolean);
+      text.textContent = [...row.content].slice(0, 240).join("");
+      const meta = document.createElement("small");
+      meta.textContent = [...new Set(metadata)].join("・");
+      text.append(meta);
       label.append(check, text);
       pool.append(label);
     }
@@ -482,7 +399,7 @@ export class MemoryConsolidationPanel {
         const source = this.items.find((item) => item.id === row.id);
         meta.textContent = [
           row.timeline?.topic,
-          row.timeline?.occurred_at ? toDateTimeInput(row.timeline.occurred_at).replace("T", " ") : null,
+          row.timeline?.occurred_at ? localTime(row.timeline.occurred_at).replace("T", " ") : null,
           kindLabel(source ?? row),
         ].filter(Boolean).join("・");
         const text = document.createElement("p");
@@ -535,7 +452,14 @@ export class MemoryConsolidationPanel {
       body: JSON.stringify(body),
       signal: AbortSignal.any([this.lifecycle.signal, AbortSignal.timeout(16_000)]),
     });
-    if (!response.ok) throw new HttpFailure(response.status);
+    if (!response.ok) {
+      if (response.status === 409 && method === "PATCH") {
+        const detail: unknown = await response.json().catch(() => null);
+        if (isRecord(detail) && isRecord(detail["detail"]) && detail["detail"]["code"] === "duplicate_memory")
+          throw new Error("duplicate_memory");
+      }
+      throw new HttpFailure(response.status);
+    }
     return response.json();
   }
 
@@ -572,8 +496,8 @@ export class MemoryConsolidationPanel {
 
   private syncControls(): void {
     const disabled = this.busy || this.working;
+    this.dates.setBusy(disabled);
     const locked = [
-      "[data-timeline-form] :is(input, select, textarea, button)",
       "[data-consolidation-remote]",
       "[data-consolidation-suggest]",
       "[data-discovery-id]",
@@ -583,12 +507,22 @@ export class MemoryConsolidationPanel {
     for (const control of this.host.querySelectorAll<HTMLElement>(locked)) {
       control.toggleAttribute("disabled", disabled);
     }
+    // The one-shot grant follows these source revisions, not a hidden checkbox.
+    // Manual selection, suggested groups and refreshes all pass here before propose().
+    const stamp = this.items.filter(row => this.selected.has(row.id))
+      .map(row => `${row.id}:${row.revision}`).sort().join(",");
+    if (stamp !== this.draftSourceStamp) {
+      this.draftSourceStamp = stamp;
+      this.el<HTMLInputElement>("[data-consolidation-remote]").checked = false;
+    }
+    const tooFew = this.el<HTMLElement>("[data-consolidation-tools]").hasAttribute("hidden");
     for (const check of this.host.querySelectorAll<HTMLInputElement>("[data-memory-source-id]")) {
-      check.disabled = disabled || (!check.checked && this.selected.size >= 5);
+      check.disabled = disabled || tooFew || (!check.checked && this.selected.size >= 5);
     }
     for (const button of this.suggestButtons) button.disabled = disabled;
     for (const button of this.discoveryButtons) button.disabled = disabled;
     this.el<HTMLButtonElement>("[data-discovery-search]").disabled = disabled || this.discoveryRecords().length < 2;
+    this.el<HTMLElement>("[data-consolidation-action]").hidden = this.selected.size < 2;
     this.el<HTMLButtonElement>("[data-consolidation-propose]").disabled = disabled || this.selected.size < 2;
     this.el<HTMLButtonElement>("[data-consolidation-approve]").disabled = disabled || this.proposal === null;
   }
@@ -624,17 +558,6 @@ function kindLabel(row: PanelMemory): string {
   if (row.timeline?.horizon === "episode" || row.kind === "episodic") return "出来事";
   if (row.timeline?.horizon === "ongoing" || row.facet === "goal" || row.facet === "project") return "進行中";
   return row.facet === "preference" ? "好み" : "記憶";
-}
-
-function fromDateTimeInput(value: string): string | null {
-  return value ? new Date(value).toISOString() : null;
-}
-
-function toDateTimeInput(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (!Number.isFinite(date.valueOf())) return "";
-  return new Date(date.valueOf() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

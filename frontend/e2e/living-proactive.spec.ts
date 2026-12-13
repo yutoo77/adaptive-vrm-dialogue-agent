@@ -36,13 +36,12 @@ test("a related suggestion does not speak through a modal and fills only a draft
   await page.route("**/models/private/character.vrm", (route) => route.abort());
   try {
     await page.goto("/");
-    const initiative = page.getByLabel("会話の区切りに前の話題を提案する");
+    const initiative = page.getByLabel("会話の合間に声をかける");
     await page.getByRole("button", { name: "設定", exact: true }).click();
-    await page.getByRole("tab", { name: "記憶", exact: true }).click();
-    await page.locator("summary").filter({ hasText: "対話の補助" }).click();
+    await page.getByRole("tab", { name: "声かけ", exact: true }).click();
     await expect(initiative).not.toBeChecked();
     await initiative.check();
-    const voice = page.getByLabel("提案を声でも伝える");
+    const voice = page.getByLabel("声でも伝える");
     await expect(voice).not.toBeChecked();
     await voice.check();
     const times = await page.evaluate(() => {
@@ -59,7 +58,7 @@ test("a related suggestion does not speak through a modal and fills only a draft
     const send = page.getByRole("button", { name: "送信", exact: true });
     await input.fill("灯籠模型の照明について話したい。");
     await send.click();
-    await expect(send).toBeVisible();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeEnabled();
     await expect(page.locator("#living-offer")).toBeHidden();
     await input.fill("灯籠模型の照明は一区切りだね。");
     await send.click();
@@ -160,13 +159,14 @@ test(`AI proposal delivery (${outcome}) gates the generated voice line before pl
   try {
     await page.goto("/");
     await page.getByRole("button", { name: "設定", exact: true }).click();
-    await page.getByRole("tab", { name: "記憶", exact: true }).click();
-    await page.locator("summary").filter({ hasText: "対話の補助" }).click();
-    await page.getByLabel("会話の区切りに前の話題を提案する").check();
-    const model = page.getByLabel("提案の判断にOpenAIを使う");
+    await page.getByRole("tab", { name: "声かけ", exact: true }).click();
+    await page.getByLabel("会話の合間に声をかける").check();
+    await page.locator("[data-grant=living-model-initiative]").click();
+    const model = page.getByLabel("判断を許可する");
     await expect(model).not.toBeChecked();
     await model.check();
-    await page.getByLabel("提案を声でも伝える").check();
+    await page.locator("#settings-back").click();
+    await page.getByLabel("声でも伝える").check();
     const times = await page.evaluate(() => {
       const now = new Date();
       const opposite = (now.getHours() * 60 + now.getMinutes() + 720) % 1440;

@@ -73,11 +73,7 @@ class OllamaDialogueProvider:
                 or target.query or target.fragment or target.port == 0):
             raise ConfigurationError("Ollama dialogue requires a supported installed local tag and loopback URL.")
         self._profile = profile
-        local_timeout = settings.ollama_dialogue_timeout_seconds
-        self._limit = (
-            max(6.0, min(settings.request_timeout_seconds, 28.0))
-            if local_timeout is None else max(6.0, min(local_timeout, 60.0))
-        )
+        self._limit = settings.ollama_dialogue_limit
         self._output_tokens = min(settings.max_output_tokens, 300)
         self._client = httpx.AsyncClient(
             base_url=settings.ollama_dialogue_base_url, trust_env=False, follow_redirects=False, verify=False,
@@ -132,7 +128,8 @@ class OllamaDialogueProvider:
         profile = self._profile
         values = "。".join(profile.speech_principles[:4])
         delivery = decision_turn_delivery(context)
-        if delivery and context.shared_decision_turn and recalled_shared_decision(context):
+        decision = recalled_shared_decision(context)
+        if delivery and context.shared_decision_turn and decision and "本人が確認した理由：" in decision.content:
             delivery += (
                 "前に選んだ理由を聞かれたら、承認済み記憶の「本人が確認した理由」の値をそのまま答える。"
                 "理由を言い換えたり、新しい評価を足したりしない。"
@@ -151,7 +148,10 @@ class OllamaDialogueProvider:
             f"{RECALL_STATUS_INSTRUCTIONS.get(context.recall_status or '', '')}"
             f"{SHORT_SOCIAL_INSTRUCTION if context.short_social_exchange else ''}"
             f"{SINGLE_SENTENCE_INSTRUCTION if context.single_sentence else ''}"
-            f"{delivery}"
+            + ("以前のしずくの声かけに返答・言及したら、会話中の該当する内容につなげる。"
+               "話題が変わった場合は最新の本人発言を優先する。"
+               if any(row.source == "initiative" for row in context.recent_messages) else "")
+            + delivery
         )}]
         notes = {key: value for key, value in (
             ("概要", context.session_summary), ("記憶", [item.prompt_text() for item in context.relevant_memories]),

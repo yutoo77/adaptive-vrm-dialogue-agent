@@ -238,7 +238,7 @@ it("lets lips and eyelids move even when an optional model expression blocks the
   const performance = { rootOffset: 0, headPitchOffset: 0, headRollOffset: 0 };
   const idle = { swayAngle: 0, breathOffset: 0, bounceOffset: 0, blinkWeight: 0 };
   controller.update(.5, idle, performance);
-  expect(weights.get("happy")).toBeGreaterThan(.7);
+  expect(weights.get("happy")).toBeCloseTo(.23, 2);
   controller.setLipSyncViseme("a", .85);
   controller.update(.14, idle, performance);
   expect(weights.get("happy")).toBe(0);
@@ -248,7 +248,7 @@ it("lets lips and eyelids move even when an optional model expression blocks the
   expect(weights.get("happy")).toBe(0);
   expect(weights.get("blink")).toBeGreaterThan(.9);
   controller.update(.4, idle, performance);
-  expect(weights.get("happy")).toBeGreaterThan(.7);
+  expect(weights.get("happy")).toBeCloseTo(.23, 1);
 });
 
 it("shares an authored pose along the neck, upper body and shoulder when those bones exist", () => {

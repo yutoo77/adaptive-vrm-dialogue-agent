@@ -12,7 +12,7 @@ import type {
 import type { CharacterState } from "../types/character";
 
 export interface TranscriptionGateway {
-  readonly getHealth: (signal?: AbortSignal) => Promise<TranscriptionHealth>;
+  readonly getHealth: (signal?: AbortSignal, onRetry?: () => void) => Promise<TranscriptionHealth>;
   readonly transcribe: (audio: Blob, signal?: AbortSignal) => Promise<TranscriptionResponse>;
 }
 
@@ -104,7 +104,9 @@ export class PushToTalkController {
     this.requestController = controller;
     this.setStatus("checking", "ローカル音声認識の接続を確認しています。", "none");
     try {
-      const health = await this.gateway.getHealth(controller.signal);
+      const health = await this.gateway.getHealth(controller.signal, () => {
+        if (this.isCurrent(operationId)) this.setStatus("checking", "音声入力の接続を再確認しています…", "none");
+      });
       if (!this.isCurrent(operationId)) return;
       await this.refreshMicrophones(false);
       if (!this.isCurrent(operationId)) return;

@@ -23,7 +23,7 @@ test("connection checks resolve before the optional default model is requested",
     // The user can draft during the probe, but may not send until the Core is ready.
     const input = page.getByRole("textbox", { name: "メッセージ", exact: true });
     await input.fill("こんにちは");
-    await expect(page.getByRole("button", { name: "送信", exact: true })).toBeDisabled();
+    await expect(page.locator("#dialogue-submit[data-mode=send]")).toBeDisabled();
     expect(modelRequested).toBe(false);
     releaseHealth();
     await expect.poll(() => modelRequested).toBe(true);

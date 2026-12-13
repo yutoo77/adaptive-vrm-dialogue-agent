@@ -196,6 +196,7 @@ test("opens the camera only on click, transfers one explicitly shared frame, and
   });
   await mount(page);
   expect(await page.evaluate(() => window.cameraHarness.requests)).toBe(0);
+  await page.locator("[data-camera-advanced] > summary").click();
   await page.getByRole("button", { name: "手振りを試す（模擬）" }).click();
   await page.getByRole("button", { name: "手振りを試す（模擬）" }).click();
   expect(await page.evaluate(() => window.cameraHarness.events)).toEqual(["simulation"]);
@@ -218,6 +219,81 @@ test("opens the camera only on click, transfers one explicitly shared frame, and
   expect(await page.evaluate(() => window.cameraHarness.active)).toEqual([true, false]);
   expect(await page.evaluate(() => window.cameraHarness.stopCount)).toBe(1);
   expect(external).toEqual([]);
+});
+
+test("keeps camera use visibly labelled in the composer until the user stops it", async ({ page }) => {
+  await page.route("**/models/private/character.vrm", route => route.abort());
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mount(page, "static", true);
+  const entry = page.locator("#vision-open");
+  await entry.click();
+  await page.getByRole("button", { name: "カメラを使う" }).click();
+  await expect(page.locator("[data-camera-status]")).toContainText("カメラ作動中");
+  await page.locator("#vision-close").click();
+  await expect(entry).toHaveAccessibleName("カメラ中");
+  expect(await page.locator("#vision-open-label").evaluate(e => {
+    const box = e.getBoundingClientRect();
+    return getComputedStyle(e).clip === "auto" && box.width > 12 && box.height > 8;
+  })).toBe(true);
+  await entry.click();
+  await page.getByRole("button", { name: "カメラを止める" }).click();
+  await page.locator("#vision-close").click();
+  await expect(entry).toHaveAccessibleName("見せる");
+  expect(await page.evaluate(() => window.cameraHarness.tracks.every(track => track.readyState === "ended"))).toBe(true);
+});
+
+test("a lost or denied camera leaves file sharing usable and no live-capture control", async ({ page }) => {
+  await page.route("**/models/private/character.vrm", route => route.abort());
+  await page.setViewportSize({ width: 390, height: 480 });
+  await mount(page, "static", true);
+  await page.locator("#vision-open").click();
+  const start = page.locator("#vision-camera-start");
+  const status = page.locator("[data-camera-status]");
+  await start.click();
+  await expect(status).toContainText("カメラ作動中");
+  await page.evaluate(() => window.cameraHarness.tracks[0]!.dispatchEvent(new Event("ended")));
+  await expect(status).toContainText("接続が切れました");
+  await expect(page.locator("[data-camera-preview]")).toBeHidden();
+  await expect(page.locator("#vision-room-camera-stop")).toBeHidden();
+  await page.evaluate(() => Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+    value: async () => { throw new DOMException("fixture", "NotAllowedError"); },
+  }));
+  await start.click();
+  await expect(status).toContainText("カメラの許可がありません");
+  await expect(page.locator("[data-camera-actions]")).toBeHidden();
+  await expect(page.locator("#vision-pick-file")).toBeEnabled();
+  await expect(start).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#vision-open")).toHaveAccessibleName("見せる");
+  expect(await page.evaluate(() => window.cameraHarness.tracks.every(track => track.readyState === "ended"))).toBe(true);
+});
+
+test("the room toolbar stops a live camera without reopening the sharing dialog", async ({ page }) => {
+  await page.route("**/models/private/character.vrm", route => route.abort());
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mount(page, "static", true);
+  const entry = page.locator("#vision-open");
+  const stop = page.getByRole("button", { name: "カメラ停止", exact: true });
+  await expect(stop).toBeHidden();
+  await entry.click();
+  await page.getByRole("button", { name: "カメラを使う" }).click();
+  await expect(page.locator("[data-camera-status]")).toContainText("カメラ作動中");
+  await page.locator("#vision-close").click();
+  await stop.click();
+  await expect(stop).toBeHidden();
+  await expect(page.locator("#vision-dialog")).toBeHidden();
+  await expect(entry).toBeFocused();
+  await expect(entry).toHaveAccessibleName("見せる");
+  expect(await page.evaluate(() => window.cameraHarness.tracks.map(track => track.readyState))).toEqual(["ended"]);
+  await page.setViewportSize({ width: 390, height: 480 });
+  await entry.click();
+  await page.getByRole("button", { name: "カメラを使う" }).click();
+  await expect(page.locator("[data-camera-status]")).toContainText("カメラ作動中");
+  await page.locator("#vision-close").click();
+  await expect(stop).toBeInViewport({ ratio: 1 });
+  await stop.click();
+  await expect(entry).toHaveAccessibleName("見せる");
+  expect(await page.evaluate(() => window.cameraHarness.tracks.map(track => track.readyState))).toEqual(["ended", "ended"]);
 });
 
 test("drops a stream granted after stop while permission was pending", async ({ page }) => {
@@ -381,6 +457,7 @@ test("opt-in virtual hand reaches the actual AvatarSample_A stage and yielding t
   await mount(page, "image", true);
   expect(await page.evaluate(() => window.unsolicitedCameraRequests)).toBe(0);
   await page.locator("#vision-open").click();
+  await page.locator("#vision-performance > summary").click();
   await page.getByLabel("しぐさを豊かに").check();
   await expect(page.locator("#stagecraft-version")).toHaveValue("stage");
   await page.locator("[data-camera-model]").setInputFiles(model!);

@@ -1,0 +1,176 @@
+#settings-personalization .policy-overview {
+  margin-block: 22px 10px;
+}
+
+#settings-personalization :is(.policy-overview, #behavior-reflection-current) h4 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--settings-ink);
+}
+
+#settings-personalization .policy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 14px;
+  align-items: center;
+  padding-block: 11px;
+  overflow-wrap: anywhere;
+}
+
+#settings-personalization .policy-row + .policy-row {
+  border-top: 1px solid var(--settings-line);
+}
+
+#settings-personalization .policy-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 12px;
+  margin-bottom: 5px;
+}
+
+#settings-personalization :is(#policy-use-status, #policy-grant-status) {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--settings-accent);
+}
+
+#settings-personalization #policy-use-status[data-state=off],
+#settings-personalization #paused-preferences small {
+  color: var(--settings-muted);
+}
+
+#settings-personalization .wish-actions-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  margin-top: 6px;
+}
+
+#settings-personalization:has(#auto-learn-adaptation:enabled:checked):not(:has(#policy-use-status[data-state=off])) .wish-learning,
+#settings-personalization:not(:has(#auto-learn-adaptation:enabled:checked)) .wish-hint,
+#settings-personalization:has(#policy-use-status[data-state=off]) .wish-hint {
+  display: none;
+}
+
+#settings-personalization #policy-learning .conversation-tool-content { gap: 0; }
+#settings-personalization #policy-learning #policy-learning-note { margin: 4px 0 0; }
+#settings-personalization .policy-row > div:first-child > p + small { margin-top: 3px; }
+#settings-personalization .policy-row button:disabled { opacity: .55; }
+#settings-personalization .policy-overview #paused-preferences:not(:empty),
+#settings-personalization #owner-preferences:not(:empty) + #behavior-policies:not(:empty) {
+  border-top: 1px solid var(--settings-line);
+}
+
+#settings-personalization .policy-row small,
+#settings-personalization .manual-in-use {
+  display: block;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--settings-muted);
+  line-height: 1.6;
+}
+
+#settings-personalization .policy-row > div:first-child > p {
+  margin: 2px 0 0;
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+#settings-personalization .policy-row button,
+#settings-personalization #personalization-manual button {
+  background: transparent;
+  color: var(--settings-accent);
+  font-size: 14px;
+  min-height: 42px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 0;
+  white-space: normal;
+}
+
+#settings-personalization .policy-row button:hover,
+#settings-personalization #personalization-manual button:hover {
+  background: var(--settings-selected);
+}
+
+#settings-personalization .policy-row button.is-danger {
+  color: var(--rose);
+}
+
+#settings-personalization .policy-action:has(.policy-confirm:not([hidden])),
+#settings-personalization #manual-behavior-actions .policy-row > .persistent-memory-note {
+  grid-column: 1 / -1;
+}
+
+#settings-personalization .policy-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  align-items: center;
+  gap: 4px;
+}
+
+#settings-personalization .policy-confirm p {
+  flex: 1 1 190px;
+}
+
+#settings-personalization #reflection-policy > details > summary {
+  font-size: 14px;
+  min-height: 43px;
+  font-weight: 500;
+  padding-block: 8px;
+  color: var(--settings-accent);
+}
+
+#settings-personalization #behavior-reflection-current section {
+  margin-block: 12px 18px;
+}
+
+#settings-personalization #behavior-reflection-current section .persistent-memory-note + .persistent-memory-note {
+  margin-top: 4px;
+}
+
+#settings-personalization #behavior-reflection-current .reflection-card {
+  display: grid;
+  gap: 4px;
+  border-top: 0;
+  padding-block: 5px 10px;
+}
+
+#settings-personalization .policy-overview:has(
+  #reflection-policy:not(:empty), #owner-preferences:not(:empty),
+  #behavior-policies:not(:empty), #behavior-reflection-status:not(:empty), #paused-preferences:not(:empty)
+) .policy-empty,
+#behavior-reflection-panel:not(:has(#behavior-reflection-current:not(:empty))),
+#personalization-manual:not(:has(input:checked, [data-recording])) .manual-in-use {
+  display: none;
+}
+
+#settings-personalization .inner-tool-panel > summary {
+  font-size: 14px;
+  font-weight: 550;
+}
+
+#settings-personalization #personalization-manual .conversation-tool-content {
+  gap: 6px;
+  padding-block: 0 8px;
+}
+
+#settings-personalization #manual-behavior-actions .vision-actions {
+  margin-block: 6px;
+}
+
+#settings-personalization #manual-behavior-actions .policy-row > button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+@media (max-width: 700px) {
+  #settings-personalization .policy-row button {
+    min-height: 44px;
+  }
+}

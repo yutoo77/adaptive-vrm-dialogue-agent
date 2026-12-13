@@ -31,7 +31,26 @@ const DIRECTED_THINKING_POSTURE = {
 };
 const DIRECTED_THINKING_GAZE = { mode: "center", pointerInfluence: 0, offsetX: 0, offsetY: 0 } as const;
 
+// Normalized fingers, not axes from a particular VRM file. Bind only
+// present joints. The index rests more open than the smaller fingers.
+const DIGITS = (["right", "left"] as const).flatMap((side) => {
+  const sign = side === "right" ? 1 : -1;
+  const digit = (name: string, yaw: number, roll: number) => ({
+    bone: (side + name) as HumanBoneName, side, yaw: sign * yaw, roll: sign * roll,
+  });
+  return [
+    digit("ThumbMetacarpal", -.5, 0), digit("ThumbProximal", 0, .21),
+    ...Object.entries({ Index: .7, Middle: 1, Ring: 1.1, Little: 1.3 }).flatMap(([finger, curl]) => {
+      return [
+        digit(finger + "Proximal", 0, .21 * curl), digit(finger + "Intermediate", 0, .36 * curl),
+        digit(finger + "Distal", 0, .17 * curl),
+      ];
+    }),
+  ];
+});
+
 const CONTROLLED_BONES: readonly HumanBoneName[] = [
+  ...DIGITS.map(({ bone }) => bone),
   VRMHumanBoneName.Hips,
   VRMHumanBoneName.Spine,
   VRMHumanBoneName.Chest,
@@ -74,6 +93,8 @@ export class CharacterController {
   private manualExpression: { readonly name: string; readonly weight: number } | null = null;
   private pointerX = 0;
   private pointerY = 0;
+  private deskGaze = 0;
+  private deskActive = false;
   private ambientGazeX = 0;
   private ambientGazeY = 0;
   private presetGazeX = 0;
@@ -126,7 +147,8 @@ export class CharacterController {
     this.pointerY = Math.max(-1, Math.min(1, y));
   }
 
-  public setAmbientGaze(x: number, y: number): void {
+  public setAmbientGaze(x: number, y: number, onDesk = false): void {
+    this.deskActive = onDesk;
     this.ambientGazeX = Math.max(-0.35, Math.min(0.35, x));
     this.ambientGazeY = Math.max(-0.25, Math.min(0.25, y));
   }
@@ -215,6 +237,8 @@ export class CharacterController {
     this.armRecoverySeconds = 0;
     this.lookAtTarget = null;
     this.gazeFocus = null;
+    this.deskActive = false;
+    this.deskGaze = 0;
     this.presetGazeX = 0;
     this.presetGazeY = 0;
     this.bones.clear();
@@ -246,6 +270,7 @@ export class CharacterController {
     this.vrm.scene.position.y = this.rootBaseY + motion.breathOffset + motion.bounceOffset + performance.rootOffset;
     this.updateExpressions(delta, motion.blinkWeight, expressive);
     this.updatePose(delta, motion.swayAngle, performance, expressive, directedPresence);
+    this.deskGaze = damp(this.deskGaze, this.deskActive ? 1 : 0, 11, delta);
     this.updateLookAt(delta, directedPresence);
   }
 
@@ -300,7 +325,7 @@ export class CharacterController {
         const profile = name.toLowerCase();
         if (profile === "happy" || profile === "surprised") target *= profile === "happy" ? .82 : .64;
       }
-      const ease = isBlink ? 22 : isMouth ? 8.5
+      const ease = isBlink ? 38 : isMouth ? 8.5
         : stageFace && target < current ? 5.8 : stageFace && hasCueRelief ? 12 : 8.5;
       const next = blockMouth || blockBlink ? 0 : damp(current, target, ease, delta);
       this.expressionValues.set(name, next);
@@ -348,8 +373,9 @@ export class CharacterController {
     const rightRoll = expressive?.rightUpperRoll ?? 0;
     // Recruit the optional collarbone first, conserve the total arm angle.
     // Small shoulder offsets are local rig handling, never model commands.
-    const leftLead = directedPresence && this.bones.has(VRMHumanBoneName.LeftShoulder) ? .13 : 0;
-    const rightLead = directedPresence && this.bones.has(VRMHumanBoneName.RightShoulder) ? .13 : 0;
+    const shoulderLead = directedPresence || expressive?.leftCurl !== undefined;
+    const leftLead = shoulderLead && this.bones.has(VRMHumanBoneName.LeftShoulder) ? .13 : 0;
+    const rightLead = shoulderLead && this.bones.has(VRMHumanBoneName.RightShoulder) ? .13 : 0;
     this.applyBoneRotation(VRMHumanBoneName.LeftShoulder, leftPitch * leftLead, leftYaw * leftLead, leftRoll * leftLead, delta, armResponse + 3);
     this.applyBoneRotation(VRMHumanBoneName.RightShoulder, rightPitch * rightLead, rightYaw * rightLead, rightRoll * rightLead, delta, armResponse + 3);
 
@@ -383,23 +409,30 @@ export class CharacterController {
       this.applyBoneRotation(
         VRMHumanBoneName.LeftHand,
         expressive?.leftHandPitch ?? 0,
-        0,
+        expressive?.leftHandYaw ?? 0,
         expressive?.leftHandRoll ?? 0,
         delta, armResponse,
       );
       this.applyBoneRotation(
         VRMHumanBoneName.RightHand,
         expressive?.rightHandPitch ?? 0,
-        0,
+        expressive?.rightHandYaw ?? 0,
         expressive?.rightHandRoll ?? 0,
         delta, armResponse,
       );
+      for (const digit of DIGITS) {
+        const curl = (digit.side === "right" ? expressive?.rightCurl : expressive?.leftCurl) ?? 0;
+        this.applyBoneRotation(digit.bone, 0, digit.yaw * curl, digit.roll * curl, delta, armResponse);
+      }
       this.armRecoverySeconds = Math.max(0, this.armRecoverySeconds - delta);
     }
 
     const neckShare = directedPresence && this.bones.has(VRMHumanBoneName.Neck) ? .17 : 0;
-    const headPitch = expressive?.headPitch ?? 0;
-    const headYaw = expressive?.headYaw ?? 0;
+    // Eyes lead; bone damping follows. Do not add a second head turn when
+    // a stage cue already owns the gaze, or when there is no eye rig.
+    const follow = hasLookAt && !directedPresence ? this.deskGaze : 0;
+    const headPitch = (expressive?.headPitch ?? 0) - follow * this.ambientGazeY * .24;
+    const headYaw = (expressive?.headYaw ?? 0) + follow * this.ambientGazeX * .25;
     const headRoll = expressive?.headRoll ?? 0;
     this.applyBoneRotation(
       VRMHumanBoneName.Head,
@@ -467,15 +500,17 @@ export class CharacterController {
     }
     const pointerX = gaze.mode === "center" ? 0 : this.pointerX * gaze.pointerInfluence;
     const pointerY = gaze.mode === "center" ? 0 : this.pointerY * gaze.pointerInfluence;
-    const nextX = gaze.offsetX + pointerX * .28;
-    const nextY = gaze.offsetY + pointerY * .16;
+    // A thought normally drifts up/left. It must not cancel a real target
+    // below the eyes (phone) or to the right within an expanded sheet.
+    const nextX = (gaze.offsetX + pointerX * .28) * (1 - this.deskGaze);
+    const nextY = (gaze.offsetY + pointerY * .16) * (1 - this.deskGaze);
     // Keep the camera and the already-shaped shared gaze live; only smooth
     // the discrete state/pointer offset, without changing experience framing.
     this.presetGazeX = this.gazeFocus ? damp(this.presetGazeX, nextX, 12.5, delta) : nextX;
     this.presetGazeY = this.gazeFocus ? damp(this.presetGazeY, nextY, 12.5, delta) : nextY;
     this.lookAtTarget.position.set(
-      this.gazeOrigin.x + this.presetGazeX + this.ambientGazeX * .28,
-      this.gazeOrigin.y + this.presetGazeY + this.ambientGazeY * .16,
+      this.gazeOrigin.x + this.presetGazeX + this.ambientGazeX * (.28 + this.deskGaze * .46),
+      this.gazeOrigin.y + this.presetGazeY + this.ambientGazeY * (.16 + this.deskGaze * .54),
       this.gazeOrigin.z,
     );
   }
